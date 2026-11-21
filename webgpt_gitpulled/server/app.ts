@@ -398,13 +398,42 @@ export function createApp(cfg: Config, rpc: Rpc) {
   app.get('/api/projects/:id/files', (req, res) => {
     const projectId = id.parse(req.params.id);
     if (!store.get('SELECT id FROM projects WHERE id=? AND user_id=?', projectId, res.locals.session.user_id)) throw Object.assign(Error('Projekt nicht gefunden.'), { status: 404 });
-    res.json(store.all('SELECT pf.*,a.mime,a.bytes,a.original_name FROM project_files pf JOIN artifacts a ON a.id=pf.artifact_id WHERE pf.project_id=? ORDER BY pf.created_at DESC', projectId));
+    res.json(store.all(`SELECT pf.*,a.mime,a.bytes,a.original_name,at.text,at.error extraction_error
+      FROM project_files pf JOIN artifacts a ON a.id=pf.artifact_id LEFT JOIN artifact_text at ON at.artifact_id=a.id
+      WHERE pf.project_id=? ORDER BY pf.created_at DESC`, projectId).map((file: any) => ({
+        ...file, text: undefined, characters: file.text?.length || 0,
+      })));
   });
-  app.post('/api/projects/:id/files', (req, res) => {
+  app.post('/api/projects/:id/files', async (req, res) => {
     const projectId = id.parse(req.params.id), artifactId = z.object({ artifactId: id }).parse(req.body).artifactId;
-    if (!store.get('SELECT id FROM projects WHERE id=? AND user_id=?', projectId, res.locals.session.user_id) || !artifacts.record(artifactId, res.locals.session.user_id)) throw Object.assign(Error('Projekt oder Datei nicht gefunden.'), { status: 404 });
-    store.run('INSERT OR IGNORE INTO project_files(id,project_id,artifact_id,name,created_at) VALUES (?,?,?,?,?)', randomUUID(), projectId, artifactId, artifacts.record(artifactId, res.locals.session.user_id)!.original_name || 'Datei', Date.now());
-    res.status(201).json({ ok: true });
+    const project = store.get('SELECT id FROM projects WHERE id=? AND user_id=?', projectId, res.locals.session.user_id);
+    const artifact = artifacts.record(artifactId, res.locals.session.user_id);
+    if (!project || !artifact) throw Object.assign(Error('Projekt oder Datei nicht gefunden.'), { status: 404 });
+    const alreadyLinked = store.get('SELECT id FROM project_files WHERE project_id=? AND artifact_id=?', projectId, artifactId);
+    const projectFileCount = store.get<{ count: number }>('SELECT COUNT(*) count FROM project_files WHERE project_id=?', projectId)!.count;
+    if (!alreadyLinked && projectFileCount >= 40) throw Object.assign(Error('Pro Fach können höchstens 40 Dateien hinterlegt werden.'), { status: 409 });
+    if (artifact.bytes > 32 * 1024 * 1024) throw Object.assign(Error('Fachdateien dürfen höchstens 32 MB groß sein.'), { status: 413 });
+    if (!['application/pdf', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'application/vnd.openxmlformats-officedocument.presentationml.presentation', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'text/csv', 'text/plain'].includes(artifact.mime))
+      throw Object.assign(Error('Unterstützt werden PDF, DOCX, PPTX, XLSX, CSV und TXT.'), { status: 415 });
+    const name = artifact.original_name || 'Datei';
+    store.run('INSERT OR IGNORE INTO project_files(id,project_id,artifact_id,name,created_at) VALUES (?,?,?,?,?)', randomUUID(), projectId, artifactId, name, Date.now());
+    let extractionError: string | null = null, characters = 0;
+    try {
+      const { extractDocumentText } = await import('./project-knowledge.js');
+      const text = await extractDocumentText(artifacts.file(artifactId, false), name);
+      store.run('INSERT OR REPLACE INTO artifact_text(artifact_id,text,error,updated_at) VALUES (?,?,NULL,?)', artifactId, text, Date.now());
+      characters = text.length;
+    } catch (error) {
+      extractionError = (error as Error).message.slice(0, 300);
+      store.run('INSERT OR REPLACE INTO artifact_text(artifact_id,text,error,updated_at) VALUES (?,?,?,?)', artifactId, '', extractionError, Date.now());
+    }
+    res.status(201).json({ ok: true, characters, extractionError });
+  });
+  app.delete('/api/projects/:id/files/:fileId', (req, res) => {
+    const projectId = id.parse(req.params.id), fileId = id.parse(req.params.fileId);
+    if (!store.get('SELECT id FROM projects WHERE id=? AND user_id=?', projectId, res.locals.session.user_id)) throw Object.assign(Error('Projekt nicht gefunden.'), { status: 404 });
+    store.run('DELETE FROM project_files WHERE id=? AND project_id=?', fileId, projectId);
+    res.json({ ok: true });
   });
   app.get('/api/projects/:id/tasks', (req, res) => {
     const projectId = id.parse(req.params.id); if (!store.get('SELECT id FROM projects WHERE id=? AND user_id=?', projectId, res.locals.session.user_id)) throw Object.assign(Error('Projekt nicht gefunden.'), { status: 404 });
@@ -495,24 +524,75 @@ export function createApp(cfg: Config, rpc: Rpc) {
   app.get('/api/chats', (req, res) => {
     const q = String(req.query.q || '').slice(0, 200);
     const archived = req.query.archived === 'true', trash = req.query.trash === 'true', favorite = req.query.favorite === 'true', projectId = req.query.projectId ? id.parse(req.query.projectId) : null, tagId = req.query.tagId ? id.parse(req.query.tagId) : null, from = Number(req.query.from || 0), to = Number(req.query.to || 0), hasFile = req.query.hasFile === 'true';
+    const userId = res.locals.session.user_id;
     const chatsResult = store.all<any>(
-        `SELECT DISTINCT c.*,p.name project_name,COALESCE((SELECT json_group_array(t.name) FROM chat_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.chat_id=c.id),'[]') tags
-         FROM chats c LEFT JOIN messages m ON m.chat_id=c.id LEFT JOIN projects p ON p.id=c.project_id
-         WHERE c.user_id=? AND c.deleted_at IS ${trash ? 'NOT ' : ''}NULL AND c.archived_at IS ${archived ? 'NOT ' : ''}NULL ${favorite ? 'AND c.favorited_at IS NOT NULL' : ''} ${projectId ? 'AND c.project_id=?' : ''} ${tagId ? 'AND EXISTS (SELECT 1 FROM chat_tags x WHERE x.chat_id=c.id AND x.tag_id=?)' : ''} ${from ? 'AND c.updated_at>=?' : ''} ${to ? 'AND c.updated_at<=?' : ''} ${hasFile ? "AND EXISTS (SELECT 1 FROM messages fm,json_each(fm.attachments) WHERE fm.chat_id=c.id)" : ''} AND (c.title LIKE ? OR m.text LIKE ?) ORDER BY c.updated_at DESC`,
-        res.locals.session.user_id,
+        `SELECT DISTINCT c.*,p.name project_name,u.username owner_username,
+           CASE WHEN c.user_id=? THEN 1 ELSE 0 END is_owner,
+           CASE WHEN c.user_id=? THEN NULL ELSE u.username END shared_by,
+           COALESCE((SELECT json_group_array(t.name) FROM chat_tags ct JOIN tags t ON t.id=ct.tag_id WHERE ct.chat_id=c.id),'[]') tags
+         FROM chats c LEFT JOIN messages m ON m.chat_id=c.id LEFT JOIN projects p ON p.id=c.project_id LEFT JOIN users u ON u.id=c.user_id
+         WHERE (c.user_id=? OR EXISTS(SELECT 1 FROM chat_shares cs WHERE cs.chat_id=c.id AND cs.user_id=?))
+           AND (c.user_id=? OR (c.deleted_at IS NULL AND c.archived_at IS NULL))
+           AND c.deleted_at IS ${trash ? 'NOT ' : ''}NULL AND c.archived_at IS ${archived ? 'NOT ' : ''}NULL ${favorite ? 'AND c.favorited_at IS NOT NULL' : ''} ${projectId ? 'AND c.project_id=?' : ''} ${tagId ? 'AND EXISTS (SELECT 1 FROM chat_tags x WHERE x.chat_id=c.id AND x.tag_id=?)' : ''} ${from ? 'AND c.updated_at>=?' : ''} ${to ? 'AND c.updated_at<=?' : ''} ${hasFile ? "AND EXISTS (SELECT 1 FROM messages fm,json_each(fm.attachments) WHERE fm.chat_id=c.id)" : ''} AND (c.title LIKE ? OR m.text LIKE ?) ORDER BY c.updated_at DESC`,
+        userId, userId, userId, userId, userId,
         ...(projectId ? [projectId] : []), ...(tagId ? [tagId] : []), ...(from ? [from] : []), ...(to ? [to] : []),
         '%' + q + '%',
         '%' + q + '%',
       );
-    res.json(chatsResult.map((chat) => ({ ...chat, tags: (() => { try { const tags = JSON.parse(chat.tags || '[]'); return Array.isArray(tags) ? tags : []; } catch { return []; } })() })));
+    res.json(chatsResult.map((chat) => ({
+      ...chat,
+      project_name: chat.is_owner ? chat.project_name : null,
+      tags: chat.is_owner ? (() => { try { const tags = JSON.parse(chat.tags || '[]'); return Array.isArray(tags) ? tags : []; } catch { return []; } })() : [],
+    })));
   });
   app.post('/api/chats', (req, res) => {
-    const { provider } = z.object({ provider: z.enum(['codex', 'antigravity']).default('codex') }).parse(req.body || {});
-    res.status(201).json(store.create('Neue Unterhaltung', null, null, res.locals.session.user_id, provider));
+    const { provider, projectId } = z.object({ provider: z.enum(['codex', 'antigravity']).default('codex'), projectId: id.nullable().optional() }).parse(req.body || {});
+    if (projectId && !store.get('SELECT id FROM projects WHERE id=? AND user_id=? AND archived_at IS NULL', projectId, res.locals.session.user_id)) throw Object.assign(Error('Fach oder Projekt nicht gefunden.'), { status: 404 });
+    const chat = store.create('Neue Unterhaltung', null, null, res.locals.session.user_id, provider);
+    if (projectId) store.run('UPDATE chats SET project_id=? WHERE id=?', projectId, chat.id);
+    res.status(201).json(store.chat(chat.id, res.locals.session.user_id));
+  });
+  app.get('/api/chats/:id/shares', (req, res) => {
+    const chatId = id.parse(req.params.id), userId = res.locals.session.user_id;
+    const chat = store.chat(chatId, userId);
+    if (!chat) throw Object.assign(Error('Gespräch nicht gefunden.'), { status: 404 });
+    const owner = store.get<{ id: string; username: string }>('SELECT id,username FROM users WHERE id=?', chat.user_id);
+    const shares = store.all<{ user_id: string; username: string; created_at: number }>(
+      `SELECT s.user_id,u.username,s.created_at FROM chat_shares s JOIN users u ON u.id=s.user_id WHERE s.chat_id=? ORDER BY u.username COLLATE NOCASE`, chatId,
+    );
+    res.json({ owner, shares, isOwner: chat.user_id === userId });
+  });
+  app.post('/api/chats/:id/shares', (req, res) => {
+    const chatId = id.parse(req.params.id), ownerId = res.locals.session.user_id;
+    const username = z.object({ username: z.string().trim().min(1).max(80) }).parse(req.body).username;
+    const chat = store.get<{ id: string }>('SELECT id FROM chats WHERE id=? AND user_id=? AND deleted_at IS NULL AND archived_at IS NULL', chatId, ownerId);
+    if (!chat) throw Object.assign(Error('Nur der Besitzer kann dieses Gespräch teilen.'), { status: 403 });
+    const recipient = store.get<{ id: string; username: string }>('SELECT id,username FROM users WHERE username=? COLLATE NOCASE AND active=1', username);
+    if (!recipient) throw Object.assign(Error('Kein aktives Konto mit diesem Nutzernamen gefunden.'), { status: 404 });
+    if (recipient.id === ownerId) throw Object.assign(Error('Du kannst das Gespräch nicht mit deinem eigenen Konto teilen.'), { status: 400 });
+    store.run('INSERT OR IGNORE INTO chat_shares(chat_id,user_id,created_at) VALUES (?,?,?)', chatId, recipient.id, Date.now());
+    store.audit(ownerId, 'chat.shared', recipient.id, { chatId });
+    chats.publish(chatId);
+    res.status(201).json({ ok: true, username: recipient.username });
+  });
+  app.delete('/api/chats/:id/shares/:userId', (req, res) => {
+    const chatId = id.parse(req.params.id), actorId = res.locals.session.user_id;
+    const targetId = req.params.userId === 'me' ? actorId : id.parse(req.params.userId);
+    const chat = store.chat(chatId, actorId);
+    if (!chat) return res.json({ ok: true });
+    const leaving = targetId === actorId && chat.user_id !== actorId;
+    if (!leaving && chat.user_id !== actorId) throw Object.assign(Error('Nur der Besitzer kann Freigaben verwalten.'), { status: 403 });
+    store.run('DELETE FROM chat_shares WHERE chat_id=? AND user_id=?', chatId, targetId);
+    store.audit(actorId, leaving ? 'chat.share.left' : 'chat.share.revoked', targetId, { chatId });
+    chats.publish(chatId);
+    res.json({ ok: true });
   });
   app.get('/api/chats/:id', (req, res) => res.json(store.snapshot(id.parse(req.params.id), res.locals.session.user_id)));
   app.patch('/api/chats/:id', (req, res) => {
     const cid = id.parse(req.params.id);
+    const current = store.chat(cid, res.locals.session.user_id);
+    if (!current) throw Object.assign(Error('Gespräch nicht gefunden.'), { status: 404 });
+    if (current.user_id !== res.locals.session.user_id) throw Object.assign(Error('Nur der Besitzer kann Gesprächseinstellungen ändern.'), { status: 403 });
     store.snapshot(cid, res.locals.session.user_id);
     const v = z.object({ title: z.string().trim().min(1).max(120).optional(), projectId: id.nullable().optional(), archived: z.boolean().optional(), favorite: z.boolean().optional(), tagIds: z.array(id).max(30).optional() }).parse(req.body);
     if (v.title !== undefined) store.run('UPDATE chats SET title=? WHERE id=?', v.title, cid);
@@ -538,6 +618,13 @@ export function createApp(cfg: Config, rpc: Rpc) {
       res.json({ ok: true });
       return;
     }
+    if (c.user_id !== res.locals.session.user_id) {
+      store.run('DELETE FROM chat_shares WHERE chat_id=? AND user_id=?', cid, res.locals.session.user_id);
+      store.audit(res.locals.session.user_id, 'chat.share.left', c.user_id || null, { chatId: cid });
+      chats.publish(cid);
+      res.json({ ok: true, left: true });
+      return;
+    }
     if (store.get("SELECT id FROM turns WHERE chat_id=? AND status IN ('starting','running')", cid))
       throw Object.assign(Error('Bitte zuerst die Antwort stoppen.'), { status: 409 });
     const days = Math.max(1, Math.min(3650, Number(store.setting('retention_days') || 30)));
@@ -545,13 +632,13 @@ export function createApp(cfg: Config, rpc: Rpc) {
     chats.publish(cid);
     res.json({ ok: true });
   });
-  app.post('/api/chats/:id/restore', (req, res) => { const cid = id.parse(req.params.id); store.snapshot(cid, res.locals.session.user_id); store.run('UPDATE chats SET deleted_at=NULL,delete_after=NULL WHERE id=?', cid); chats.publish(cid); res.json({ ok: true }); });
+  app.post('/api/chats/:id/restore', (req, res) => { const cid = id.parse(req.params.id); const chat = store.chat(cid, res.locals.session.user_id); if (!chat || chat.user_id !== res.locals.session.user_id) throw Object.assign(Error('Nur der Besitzer kann dieses Gespräch wiederherstellen.'), { status: 403 }); store.run('UPDATE chats SET deleted_at=NULL,delete_after=NULL WHERE id=?', cid); chats.publish(cid); res.json({ ok: true }); });
   app.get('/api/chats/:id/export/markdown', (req, res) => {
     const cid = id.parse(req.params.id);
     const snapshot = store.snapshot(cid, res.locals.session.user_id);
     const body = ['# ' + snapshot.chat.title, '', ...snapshot.messages.flatMap((m: any) => {
       const attachments = (m.attachments || []).map((file: string) => `![Bild](${cfg.baseUrl}/api/files/${file})`);
-      return [`## ${m.role === 'user' ? 'Du' : 'Assistent'}`, '', m.text || '', ...attachments, ''];
+      return [`## ${m.role === 'user' ? m.sender_username || 'Du' : 'Assistent'}`, '', m.text || '', ...attachments, ''];
     })].join('\n');
     store.audit(res.locals.session.user_id, 'chat.exported', null, { chatId: cid, format: 'markdown' });
     res.set({ 'Content-Type': 'text/markdown; charset=utf-8', 'Cache-Control': 'no-store', 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(snapshot.chat.title.slice(0, 80) + '.md') }).send(body);
@@ -562,7 +649,7 @@ export function createApp(cfg: Config, rpc: Rpc) {
     res.set({ 'Content-Type': 'application/pdf', 'Cache-Control': 'no-store', 'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(snapshot.chat.title.slice(0, 80) + '.pdf') });
     const pdf = new PDFDocument({ margin: 48, info: { Title: snapshot.chat.title } }); pdf.pipe(res); pdf.fontSize(20).text(snapshot.chat.title); pdf.moveDown();
     for (const m of snapshot.messages) {
-      pdf.fontSize(13).text(m.role === 'user' ? 'Du' : 'Assistent'); pdf.fontSize(10).text(m.text || '');
+      pdf.fontSize(13).text(m.role === 'user' ? m.sender_username || 'Du' : 'Assistent'); pdf.fontSize(10).text(m.text || '');
       for (const file of m.attachments || []) { const a = artifacts.record(file); if (a?.mime === 'image/png') { try { pdf.moveDown(0.3); pdf.image(artifacts.file(file), { fit: [420, 300] }); } catch {} } else if (a) pdf.fontSize(9).fillColor('#555').text('Anhang: ' + (a.original_name || file)).fillColor('#000'); }
       pdf.moveDown();
     }
@@ -584,18 +671,25 @@ export function createApp(cfg: Config, rpc: Rpc) {
       .object({ key: id, text: z.string().max(100000), attachments: z.array(id).max(6), deepResearch: z.boolean().default(false) })
       .refine((v) => v.text.trim() || v.attachments.length)
       .parse(req.body);
+    const chatId = id.parse(req.params.id);
     for (const f of v.attachments)
-      if (!store.get('SELECT id FROM artifacts WHERE id=? AND user_id=?', f, res.locals.session.user_id))
-        throw Object.assign(Error('Bild nicht gefunden.'), { status: 404 });
-    res.status(202).json(await chats.send(id.parse(req.params.id), v.key, v.text, v.attachments, res.locals.session.user_id, v.deepResearch, false));
+      if (!chats.canUseArtifact(f, res.locals.session.user_id, chatId))
+        throw Object.assign(Error('Datei oder Gespräch nicht gefunden.'), { status: 404 });
+    res.status(202).json(await chats.send(chatId, v.key, v.text, v.attachments, res.locals.session.user_id, v.deepResearch, false));
   });
   app.post('/api/chats/:id/send-local', async (req, res) => {
     const v = z.object({ key: id, text: z.string().max(100000), attachments: z.array(id).max(12), deepResearch: z.boolean().default(false) })
       .refine((v) => v.text.trim() || v.attachments.length).parse(req.body);
+    const chatId = id.parse(req.params.id);
     for (const artifactId of v.attachments)
-      if (!store.get('SELECT id FROM artifacts WHERE id=? AND user_id=?', artifactId, res.locals.session.user_id))
-        throw Object.assign(Error('Anhang nicht gefunden.'), { status: 404 });
-    res.status(202).json(await chats.send(id.parse(req.params.id), v.key, v.text, v.attachments, res.locals.session.user_id, v.deepResearch, true));
+      if (!chats.canUseArtifact(artifactId, res.locals.session.user_id, chatId))
+        throw Object.assign(Error('Datei oder Gespräch nicht gefunden.'), { status: 404 });
+    res.status(202).json(await chats.send(chatId, v.key, v.text, v.attachments, res.locals.session.user_id, v.deepResearch, true));
+  });
+  app.post('/api/chats/:id/project-context', async (req, res) => {
+    const chatId = id.parse(req.params.id), query = z.object({ query: z.string().max(100000) }).parse(req.body).query;
+    store.snapshot(chatId, res.locals.session.user_id);
+    res.json({ context: await chats.projectContextForChat(chatId, query, res.locals.session.user_id) });
   });
   app.post('/api/chats/:id/complete-local', (req, res) => {
     const v = z.object({ turnId: id, text: z.string().max(100000).default(''), attachments: z.array(id).max(12).default([]), conversationId: z.string().max(160).default(''), error: z.string().max(1000).optional() }).parse(req.body);
@@ -639,7 +733,10 @@ export function createApp(cfg: Config, rpc: Rpc) {
     };
     // Subscribe before replay; synchronous SQLite operations prevent a replay/live gap.
     const onEvent = (chat: string, eid: number, data: any) => {
-      if (chat === cid && eid > after) send(eid, data);
+      if (chat === cid && eid > after) {
+        if (!store.chat(cid, session.user_id)) { res.end(); return; }
+        send(eid, data);
+      }
     };
     chats.on('event', onEvent);
     const events = store.all(
@@ -657,14 +754,16 @@ export function createApp(cfg: Config, rpc: Rpc) {
         res.end();
         return;
       }
-      if (!store.chat(cid)) {
+      if (!store.chat(cid, session.user_id)) {
         res.end();
         return;
       }
       res.write(': heartbeat\n\n');
     }, 10000);
     const onDown = () => {
-      if (!closed) send(store.snapshot(cid).eventId, { type: 'changed' });
+      if (closed) return;
+      if (!store.chat(cid, session.user_id)) { res.end(); return; }
+      send(store.snapshot(cid).eventId, { type: 'changed' });
     };
     chats.on('changed', onDown);
     const deleted = (chat: string) => {
@@ -707,15 +806,63 @@ export function createApp(cfg: Config, rpc: Rpc) {
   });
   app.post('/api/documents', upload.single('document'), async (req, res) => {
     if (!req.file) throw Object.assign(Error('Datei fehlt.'), { status: 400 });
-    const allowed: Record<string, string> = { '.pdf': 'application/pdf', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.csv': 'text/csv', '.txt': 'text/plain', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.avi': 'video/x-msvideo' };
-    const ext = path.extname(req.file.originalname).toLowerCase(), mime = allowed[ext]; if (!mime) throw Object.assign(Error('Erlaubt sind PDF, DOCX, XLSX, CSV, TXT sowie MP4, MOV, WebM und AVI.'), { status: 415 });
+    const allowed: Record<string, string> = { '.pdf': 'application/pdf', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', '.csv': 'text/csv', '.txt': 'text/plain', '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.avi': 'video/x-msvideo' };
+    const ext = path.extname(req.file.originalname).toLowerCase(), mime = allowed[ext]; if (!mime) throw Object.assign(Error('Erlaubt sind PDF, DOCX, PPTX, XLSX, CSV, TXT sowie MP4, MOV, WebM und AVI.'), { status: 415 });
     res.status(201).json({ id: await artifacts.saveDocument(req.file.buffer, req.file.originalname, mime, res.locals.session.user_id), name: req.file.originalname, mime });
+  });
+  app.get('/api/shared-files', (req, res) => {
+    res.json(store.all(
+      `SELECT a.id,a.mime,a.bytes,a.original_name name,s.created_at,u.username shared_by
+         FROM artifact_shares s JOIN artifacts a ON a.id=s.artifact_id JOIN users u ON u.id=s.shared_by
+        WHERE s.user_id=? ORDER BY s.created_at DESC`,
+      res.locals.session.user_id,
+    ));
+  });
+  app.get('/api/files/:id/shares', (req, res) => {
+    const fileId = id.parse(req.params.id), userId = res.locals.session.user_id;
+    const artifact = artifacts.record(fileId, userId);
+    if (!artifact) throw Object.assign(Error('Datei nicht gefunden.'), { status: 404 });
+    const shares = store.all<{ user_id: string; username: string; created_at: number }>(
+      `SELECT s.user_id,u.username,s.created_at FROM artifact_shares s JOIN users u ON u.id=s.user_id WHERE s.artifact_id=? ORDER BY u.username COLLATE NOCASE`, fileId,
+    );
+    res.json({ file: { id: fileId, name: artifact.original_name || 'Datei' }, shares });
+  });
+  app.post('/api/files/:id/shares', (req, res) => {
+    const fileId = id.parse(req.params.id), ownerId = res.locals.session.user_id;
+    const username = z.object({ username: z.string().trim().min(1).max(80) }).parse(req.body).username;
+    if (!artifacts.record(fileId, ownerId)) throw Object.assign(Error('Nur der Dateibesitzer kann diese Datei teilen.'), { status: 404 });
+    const recipient = store.get<{ id: string; username: string }>('SELECT id,username FROM users WHERE username=? COLLATE NOCASE AND active=1', username);
+    if (!recipient) throw Object.assign(Error('Kein aktives Konto mit diesem Nutzernamen gefunden.'), { status: 404 });
+    if (recipient.id === ownerId) throw Object.assign(Error('Du kannst die Datei nicht mit deinem eigenen Konto teilen.'), { status: 400 });
+    store.run('INSERT OR IGNORE INTO artifact_shares(artifact_id,user_id,shared_by,created_at) VALUES (?,?,?,?)', fileId, recipient.id, ownerId, Date.now());
+    store.audit(ownerId, 'file.shared', recipient.id, { fileId });
+    res.status(201).json({ ok: true, username: recipient.username });
+  });
+  app.delete('/api/files/:id/shares/:userId', (req, res) => {
+    const fileId = id.parse(req.params.id), actorId = res.locals.session.user_id;
+    const targetId = req.params.userId === 'me' ? actorId : id.parse(req.params.userId);
+    const artifact = artifacts.record(fileId);
+    if (!artifact) return res.json({ ok: true });
+    const leaving = targetId === actorId && artifact.user_id !== actorId;
+    if (!leaving && artifact.user_id !== actorId) throw Object.assign(Error('Nur der Dateibesitzer kann Freigaben verwalten.'), { status: 403 });
+    store.run('DELETE FROM artifact_shares WHERE artifact_id=? AND user_id=?', fileId, targetId);
+    store.audit(actorId, leaving ? 'file.share.left' : 'file.share.revoked', targetId, { fileId });
+    res.json({ ok: true });
   });
   app.get('/api/files/:id', (req, res) => {
     const fid = id.parse(req.params.id);
+    const userId = res.locals.session.user_id;
     const canRead = res.locals.session.access_level === 'superuser'
       ? store.get('SELECT id FROM artifacts WHERE id=?', fid)
-      : store.get('SELECT id FROM artifacts WHERE id=? AND user_id=?', fid, res.locals.session.user_id);
+      : store.get('SELECT id FROM artifacts WHERE id=? AND user_id=?', fid, userId)
+        || store.get('SELECT artifact_id FROM artifact_shares WHERE artifact_id=? AND user_id=?', fid, userId)
+        || store.get(
+          `SELECT 1 FROM messages m JOIN chats c ON c.id=m.chat_id CROSS JOIN json_each(m.attachments) j
+            WHERE j.value=? AND (c.user_id=? OR (c.deleted_at IS NULL AND c.archived_at IS NULL AND EXISTS(
+              SELECT 1 FROM chat_shares cs WHERE cs.chat_id=c.id AND cs.user_id=?
+            ))) LIMIT 1`,
+          fid, userId, userId,
+        );
     if (!canRead) {
       res.status(404).end();
       return;

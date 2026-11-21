@@ -1053,10 +1053,15 @@ dialog > p {
 .admin-edit { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 .admin-edit label { grid-column: 1 / -1; }
 .admin-edit button { grid-column: 1 / -1; justify-self: start; padding: 8px 11px; }
+.admin-reset { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; margin: 10px 0; }
+.admin-reset label { display: grid; gap: 6px; align-items: stretch; }
+.admin-reset label input { width: 100%; min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: var(--surface); }
+.admin-reset .success { grid-column: 1 / -1; margin: 0; }
 .admin-actions { display: flex; gap: 14px; margin-top: 8px; }
-.project-controls { display: grid; grid-template-columns: 1fr auto; gap: 7px; margin: 10px 0 4px; }
+.project-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 7px; margin: 10px 0 4px; }
 .project-controls select { min-width: 0; color: var(--ink); background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 8px; }
 .project-controls .quiet, .archive-filter { font-size: 11px; padding: 7px 8px; }
+.project-controls .knowledge-open { min-width: 32px; justify-content: center; }
 .archive-filter { margin: 3px 0 10px; color: var(--muted); }
 .chat-link small { display: block; margin-top: 3px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 10px; }
 .gallery-grid { display:grid; grid-template-columns:repeat(3,1fr); gap:10px; max-height:65vh; overflow:auto; }
@@ -1066,6 +1071,30 @@ dialog > p {
 .topic-row { display:flex; gap:5px; margin-top:4px; overflow:hidden; }
 .topic-row span { font-size:10px; border:1px solid var(--line); color:var(--muted); border-radius:999px; padding:2px 6px; white-space:nowrap; }
 .file-chip { display:block; padding:12px; min-width:76px; border:1px solid var(--line); border-radius:8px; color:var(--muted); font-size:11px; }
+.project-knowledge-files { display: grid; gap: 8px; margin: 15px 0; max-height: 45vh; overflow: auto; }
+.project-knowledge-file { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px; border:1px solid var(--line); border-radius:9px; }
+.project-knowledge-file > div { min-width:0; }
+.project-knowledge-file strong, .project-knowledge-file small { display:block; overflow-wrap:anywhere; }
+.project-knowledge-file small { margin-top:4px; color:var(--muted); font-size:11px; }
+.voice-status { display:flex; flex-direction:column; gap:4px; margin:0 0 10px; color:var(--ink); font-size:12px; }
+.voice-status span { color:var(--muted); overflow-wrap:anywhere; }
+.voice-status small { color:var(--muted); font-size:10px; }
+.voice-toggle.active { color:var(--accent); background:color-mix(in srgb, var(--accent) 13%, transparent); }
+.shared-files-open { display:flex; align-items:center; gap:7px; }
+.shared-chat-label { display:block; color:var(--muted); font-size:11px; margin-top:2px; }
+.attachment-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin-top:3px; }
+.share-form { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:9px; align-items:end; margin:14px 0; }
+.share-form label { display:grid; gap:6px; color:var(--muted); font-size:12px; }
+.share-form input { min-width:0; border:1px solid var(--line); border-radius:9px; padding:10px; color:var(--ink); background:var(--surface); }
+.share-list { display:grid; gap:8px; margin:16px 0; max-height:45vh; overflow:auto; }
+.share-list > strong { font-size:13px; }
+.share-row, .shared-file-row { display:flex; align-items:center; gap:10px; min-width:0; padding:10px; border:1px solid var(--line); border-radius:9px; }
+.share-row { justify-content:space-between; }
+.shared-file-row { flex-wrap:wrap; }
+.shared-file-row > span { flex:1 1 150px; min-width:0; }
+.shared-file-row strong, .shared-file-row small { display:block; overflow-wrap:anywhere; }
+.shared-file-row small { margin-top:4px; color:var(--muted); font-size:11px; }
+.shared-file-row .secondary { padding:7px 9px; font-size:11px; }
 .superuser-filters { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 12px 0 18px; }
 .superuser-filters select, .superuser-section input, .superuser-section textarea { width: 100%; border: 1px solid var(--line); border-radius: 9px; padding: 10px; color: var(--ink); background: var(--surface); }
 .superuser-section { border-top: 1px solid var(--line); padding: 16px 0; }

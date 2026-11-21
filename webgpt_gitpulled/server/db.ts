@@ -12,6 +12,10 @@ export type Chat = {
   user_id?: string | null;
   provider: 'codex' | 'antigravity';
   antigravity_conversation_id: string | null;
+  project_id?: string | null;
+  is_owner?: number;
+  shared_by?: string | null;
+  owner_username?: string | null;
 };
 export type User = {
   id: string;
@@ -36,6 +40,7 @@ export type Turn = {
   error: string | null;
   created_at: number;
   research_mode: number;
+  requested_by?: string | null;
 };
 export type Message = {
   id: string;
@@ -45,6 +50,8 @@ export type Message = {
   text: string;
   attachments: string;
   ordinal: number;
+  sender_user_id?: string | null;
+  sender_username?: string | null;
 };
 // Append migrations; never change a released migration.
 const migrations = [
@@ -182,6 +189,33 @@ ALTER TABLE user_preferences ADD COLUMN clean_text_enabled INTEGER NOT NULL DEFA
 ALTER TABLE chats ADD COLUMN provider TEXT NOT NULL DEFAULT 'codex' CHECK(provider IN ('codex','antigravity'));
 ALTER TABLE chats ADD COLUMN antigravity_conversation_id TEXT;
 `,
+  `
+CREATE TABLE artifact_text(
+  artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id) ON DELETE CASCADE,
+  text TEXT NOT NULL DEFAULT '',
+  error TEXT,
+  updated_at INTEGER NOT NULL
+);
+`,
+  `
+ALTER TABLE turns ADD COLUMN requested_by TEXT REFERENCES users(id);
+ALTER TABLE messages ADD COLUMN sender_user_id TEXT REFERENCES users(id);
+CREATE TABLE chat_shares(
+  chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(chat_id,user_id)
+);
+CREATE INDEX chat_shares_user ON chat_shares(user_id,created_at DESC);
+CREATE TABLE artifact_shares(
+  artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  shared_by TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(artifact_id,user_id)
+);
+CREATE INDEX artifact_shares_user ON artifact_shares(user_id,created_at DESC);
+`,
 ];
 export class Store {
   db: Database.Database;
@@ -220,7 +254,16 @@ export class Store {
   }
   chat(id: string, userId?: string) {
     return userId
-      ? this.get<Chat>('SELECT * FROM chats WHERE id=? AND user_id=?', id, userId)
+      ? this.get<Chat>(
+          `SELECT c.*,u.username AS owner_username,
+             CASE WHEN c.user_id=? THEN 1 ELSE 0 END AS is_owner,
+             CASE WHEN c.user_id=? THEN NULL ELSE u.username END AS shared_by
+           FROM chats c JOIN users u ON u.id=c.user_id
+          WHERE c.id=? AND (c.user_id=? OR (c.deleted_at IS NULL AND c.archived_at IS NULL AND EXISTS (
+            SELECT 1 FROM chat_shares s WHERE s.chat_id=c.id AND s.user_id=?
+          )))`,
+          userId, userId, id, userId, userId,
+        )
       : this.get<Chat>('SELECT * FROM chats WHERE id=?', id);
   }
   create(
@@ -251,22 +294,27 @@ export class Store {
     return {
       chat,
       messages: this.all<Message>(
-        'SELECT * FROM messages WHERE chat_id=? ORDER BY ordinal',
+        'SELECT m.*,u.username sender_username FROM messages m LEFT JOIN users u ON u.id=m.sender_user_id WHERE m.chat_id=? ORDER BY m.ordinal',
         id,
       ).map((m) => {
         const attachments = JSON.parse(m.attachments) as string[];
         const attachmentMeta: Record<string, { mime: string; name: string | null }> = {};
         for (const artifactId of attachments) {
-          const artifact = chat.user_id
-            ? this.get<{ mime: string; original_name: string | null }>(
-                'SELECT mime,original_name FROM artifacts WHERE id=? AND user_id=?', artifactId, chat.user_id,
-              )
-            : this.get<{ mime: string; original_name: string | null }>(
-                'SELECT mime,original_name FROM artifacts WHERE id=?', artifactId,
-              );
-          if (artifact) attachmentMeta[artifactId] = { mime: artifact.mime, name: artifact.original_name };
+          const artifact = this.get<{ mime: string; original_name: string | null; user_id: string | null }>(
+            'SELECT mime,original_name,user_id FROM artifacts WHERE id=?', artifactId,
+          );
+          if (artifact) attachmentMeta[artifactId] = {
+            mime: artifact.mime,
+            name: artifact.original_name,
+            canShare: !!userId && artifact.user_id === userId,
+          };
         }
-        return { ...m, attachments, attachmentMeta };
+        return {
+          ...m,
+          sender_username: m.sender_username || (m.role === 'user' && !m.sender_user_id ? chat.owner_username || null : null),
+          attachments,
+          attachmentMeta,
+        };
       }),
       turns: this.all<Turn>('SELECT * FROM turns WHERE chat_id=? ORDER BY created_at', id),
       eventId: this.get<{ id: number }>(

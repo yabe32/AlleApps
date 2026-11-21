@@ -30,6 +30,10 @@ import {
   GitBranch,
   Image as ImageIcon,
   Users,
+  BookOpen,
+  Mic,
+  Share2,
+  FolderOpen,
 } from 'lucide-react';
 import { api, setCsrf, type Chat, type Snapshot, type Message } from './api';
 import 'katex/dist/katex.min.css';
@@ -477,6 +481,7 @@ function AdminPanel({ close, isSuperuser }: { close: () => void; isSuperuser: bo
   const [data, setData] = useState<any>(),
     [models, setModels] = useState<any>(),
     [error, setError] = useState(''),
+    [passwordUpdatedFor, setPasswordUpdatedFor] = useState<string | null>(null),
     [busy, setBusy] = useState(false);
   const refresh = useCallback(async () => {
     try {
@@ -489,6 +494,16 @@ function AdminPanel({ close, isSuperuser }: { close: () => void; isSuperuser: bo
     setBusy(true); setError('');
     try { await api('/admin/users/' + id, 'PATCH', body); await refresh(); }
     catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  async function resetPassword(id: string, password: string, form: HTMLFormElement) {
+    setBusy(true); setError(''); setPasswordUpdatedFor(null);
+    try {
+      await api('/admin/users/' + id, 'PATCH', { password });
+      form.reset();
+      setPasswordUpdatedFor(id);
+      await refresh();
+    } catch (e) { setError((e as Error).message); }
     finally { setBusy(false); }
   }
   return <Modal title="Admin-Panel" close={close}>
@@ -540,7 +555,7 @@ function AdminPanel({ close, isSuperuser }: { close: () => void; isSuperuser: bo
           Eingabe: {Number(u.input_tokens || 0).toLocaleString('de-DE')} · Ausgabe inkl. Reasoning: {Number(u.output_tokens || 0).toLocaleString('de-DE')}
         </p>
         <small>Tokenlimit: 5 Std. {u.token_limit_five_hours ? Number(u.token_limit_five_hours).toLocaleString('de-DE') : 'unbegrenzt'} · Woche {u.token_limit_week ? Number(u.token_limit_week).toLocaleString('de-DE') : 'unbegrenzt'} (0 = unbegrenzt)</small>
-        <form className="admin-edit" onSubmit={(e) => { e.preventDefault(); const form = new FormData(e.currentTarget); const password = String(form.get('password') || ''); void change(u.id, { username: form.get('username'), accountGroup: form.get('account-group'), rateLimitPerHour: Number(form.get('limit')), tokenLimitFiveHours: Number(form.get('token-five')), tokenLimitWeek: Number(form.get('token-week')), imageLimitPerHour: Number(form.get('image-limit')), webSearchLimitPerHour: Number(form.get('search-limit')), uploadLimitMb: Number(form.get('upload-limit')), parallelTurnLimit: Number(form.get('parallel-limit')), ...(password ? { password } : {}) }); }}>
+        <form className="admin-edit" onSubmit={(e) => { e.preventDefault(); const form = new FormData(e.currentTarget); void change(u.id, { username: form.get('username'), accountGroup: form.get('account-group'), rateLimitPerHour: Number(form.get('limit')), tokenLimitFiveHours: Number(form.get('token-five')), tokenLimitWeek: Number(form.get('token-week')), imageLimitPerHour: Number(form.get('image-limit')), webSearchLimitPerHour: Number(form.get('search-limit')), uploadLimitMb: Number(form.get('upload-limit')), parallelTurnLimit: Number(form.get('parallel-limit')) }); }}>
           <label>Tokenlimit 5 Std. <input name="token-five" aria-label={'Tokenlimit für fünf Stunden für ' + u.username} type="number" min={0} max={1000000000} defaultValue={u.token_limit_five_hours} /></label>
           <label>Tokenlimit Woche <input name="token-week" aria-label={'Wöchentliches Tokenlimit für ' + u.username} type="number" min={0} max={1000000000} defaultValue={u.token_limit_week} /></label>
           <label>Bilder / Std. <input name="image-limit" type="number" min={0} defaultValue={u.image_limit_per_hour} /></label>
@@ -549,9 +564,18 @@ function AdminPanel({ close, isSuperuser }: { close: () => void; isSuperuser: bo
           <label>Parallele Antworten <input name="parallel-limit" type="number" min={1} defaultValue={u.parallel_turn_limit} /></label>
           <input name="username" aria-label={'Benutzername für ' + u.username} defaultValue={u.username} required maxLength={80} />
           <input name="account-group" aria-label={'Kontogruppe für ' + u.username} defaultValue={u.account_group || ''} placeholder="Gruppe, z. B. Arbeit" maxLength={80} />
-          <input name="password" aria-label={'Neues Passwort für ' + u.username} placeholder="Neues Passwort (optional)" type="password" minLength={12} maxLength={128} />
           <label>Stundenlimit <input name="limit" aria-label={'Stundenlimit für ' + u.username} type="number" min={1} max={10000} defaultValue={u.rate_limit_per_hour} /></label>
           <button className="secondary" disabled={busy}>Änderungen speichern</button>
+        </form>
+        <form className="admin-reset" onSubmit={(e) => {
+          e.preventDefault();
+          const form = e.currentTarget;
+          const password = String(new FormData(form).get('password') || '');
+          void resetPassword(u.id, password, form);
+        }}>
+          <label>Neues Passwort für {u.username}<input name="password" aria-label={'Neues Passwort für ' + u.username} placeholder="Mindestens 12 Zeichen" type="password" autoComplete="new-password" required minLength={12} maxLength={128} /></label>
+          <button className="secondary" disabled={busy || (u.role === 'superuser' && !isSuperuser)}>Passwort zurücksetzen</button>
+          {passwordUpdatedFor === u.id && <small className="success" role="status">Passwort geändert. Andere Sitzungen dieses Kontos wurden abgemeldet.</small>}
         </form>
         <div className="admin-actions"><button className="quiet" disabled={busy} onClick={() => void change(u.id, { active: !u.active })}>{u.active ? 'Deaktivieren' : 'Freischalten'}</button>{(isSuperuser || u.role !== 'superuser') && <button className="quiet" disabled={busy} onClick={() => void change(u.id, { role: u.role === 'admin' ? 'member' : 'admin' })}>{u.role === 'admin' ? 'Zum Mitglied machen' : 'Zum Admin machen'}</button>}</div>
       </article>)}
@@ -608,12 +632,128 @@ function GalleryPanel({ close, openChat }: { close: () => void; openChat: (id: s
   useEffect(() => { void api<any[]>('/gallery').then(setImages).catch((e) => setError(e.message)); }, []);
   return <Modal title="Bildgalerie" close={close}><p className="muted">Bilder aus deinen Gesprächen.</p>{error && <p className="error">{error}</p>}<div className="gallery-grid">{images.map((image) => <button key={image.id} className="gallery-item" onClick={() => { close(); openChat(image.chat_id); }}><img src={'/api/files/' + image.id} alt={image.title} /><small>{image.title}</small></button>)}</div></Modal>;
 }
+function ProjectKnowledgeModal({ project, close, shareFile }: { project: any; close: () => void; shareFile: (id: string, name: string) => void }) {
+  const [files, setFiles] = useState<any[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const input = useRef<HTMLInputElement>(null);
+  const refresh = useCallback(async () => setFiles(await api('/projects/' + project.id + '/files')), [project.id]);
+  useEffect(() => { void refresh().catch((e) => setError((e as Error).message)); }, [refresh]);
+  async function upload(selected: FileList | null) {
+    if (!selected?.length) return;
+    setBusy(true); setError('');
+    try {
+      for (const file of Array.from(selected)) {
+        if (file.size > 32 * 1024 * 1024) throw Error(`${file.name} ist größer als 32 MB.`);
+        const form = new FormData(); form.append('document', file);
+        const artifact = await api<{ id: string }>('/documents', 'POST', form);
+        const result = await api<{ extractionError?: string }>(`/projects/${project.id}/files`, 'POST', { artifactId: artifact.id });
+        if (result.extractionError) setError(`${file.name}: ${result.extractionError}`);
+      }
+      await refresh();
+    } catch (e) { setError((e as Error).message); await refresh().catch(() => {}); }
+    finally { setBusy(false); if (input.current) input.current.value = ''; }
+  }
+  return <Modal title={`Fachwissen · ${project.name}`} close={close}>
+    <p className="muted">Diese Dateien stehen automatisch in allen Chats dieses Fachs als Quellen bereit. Pro Frage werden passende Textabschnitte gesucht.</p>
+    {error && <p className="error" role="alert">{error}</p>}
+    <button className="secondary" disabled={busy || files.length >= 40} onClick={() => input.current?.click()}>
+      <Paperclip size={16} /> {busy ? 'Datei wird verarbeitet …' : 'Dateien hinzufügen'}
+    </button>
+    <input hidden ref={input} type="file" accept=".pdf,.docx,.pptx,.xlsx,.csv,.txt" multiple onChange={(e) => void upload(e.target.files)} />
+    <div className="project-knowledge-files">
+      {files.length ? files.map((file) => (
+        <div className="project-knowledge-file" key={file.id}>
+          <div><strong>{file.name}</strong><small>{(file.bytes / 1024).toFixed(0)} KB · {file.characters ? `${Number(file.characters).toLocaleString('de-DE')} Zeichen indexiert` : file.extraction_error || 'Noch nicht lesbar indexiert'}</small></div>
+          <button className="icon" aria-label={`${file.name} teilen`} title="Datei teilen" disabled={busy} onClick={() => shareFile(file.artifact_id, file.name)}><Share2 size={15} /></button>
+          <button className="icon" aria-label={`${file.name} aus dem Fachwissen entfernen`} title="Aus Fachwissen entfernen" disabled={busy} onClick={async () => {
+            setBusy(true); setError('');
+            try { await api(`/projects/${project.id}/files/${file.id}`, 'DELETE'); await refresh(); }
+            catch (e) { setError((e as Error).message); }
+            finally { setBusy(false); }
+          }}><X size={16} /></button>
+        </div>
+      )) : <p className="muted">Für dieses Fach sind noch keine Dateien hinterlegt.</p>}
+    </div>
+    <p className="upload-note">PDF, Word, PowerPoint, Excel, CSV und Textdateien · maximal 40 Dateien und 32 MB je Datei. Eingescannte PDFs benötigen OCR.</p>
+  </Modal>;
+}
+function ShareManagerModal({ target, close, changed }: { target: { kind: 'chat' | 'file'; id: string; name: string }; close: () => void; changed: (left?: boolean) => void }) {
+  const [data, setData] = useState<any>(null), [username, setUsername] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
+  const endpoint = `/${target.kind === 'chat' ? 'chats' : 'files'}/${target.id}/shares`;
+  const refresh = useCallback(async () => setData(await api(endpoint)), [endpoint]);
+  useEffect(() => { void refresh().catch((e) => setError((e as Error).message)); }, [refresh]);
+  const isOwner = target.kind === 'file' || !!data?.isOwner;
+  async function share(e: React.FormEvent) {
+    e.preventDefault(); setBusy(true); setError(''); setNotice('');
+    try {
+      const result = await api<{ username: string }>(endpoint, 'POST', { username });
+      setNotice(`Mit ${result.username} geteilt.`); setUsername(''); await refresh(); changed();
+    } catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  async function remove(userId: string) {
+    setBusy(true); setError('');
+    try { await api(`${endpoint}/${userId}`, 'DELETE'); await refresh(); changed(); }
+    catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  async function leave() {
+    setBusy(true); setError('');
+    try { await api(`${endpoint}/me`, 'DELETE'); changed(target.kind === 'chat'); close(); }
+    catch (e) { setError((e as Error).message); }
+    finally { setBusy(false); }
+  }
+  const shares = data?.shares || [];
+  return <Modal title={target.kind === 'chat' ? `Gespräch teilen · ${target.name}` : `Datei teilen · ${target.name}`} close={close}>
+    <p className="muted">{target.kind === 'chat' ? `Besitzer: ${data?.owner?.username || '…'}. Geteilte Nutzer sehen den Verlauf und können im selben Gespräch weiterschreiben.` : 'Geteilte Nutzer können die Datei ansehen, herunterladen und in ihren Gesprächen verwenden.'}</p>
+    {error && <p className="error" role="alert">{error}</p>}{notice && <p className="success" role="status">{notice}</p>}
+    {isOwner && data ? <form className="share-form" onSubmit={(e) => void share(e)}>
+      <label>Nutzername des WebGPT-Kontos<input value={username} onChange={(e) => setUsername(e.target.value)} maxLength={80} autoComplete="off" required /></label>
+      <button className="primary" disabled={busy || !username.trim()}><Share2 size={16} /> {busy ? 'Wird geteilt …' : 'Freigeben'}</button>
+    </form> : !data ? <p className="muted">Freigaben werden geladen …</p> : null}
+    <div className="share-list">
+      <strong>{target.kind === 'chat' ? 'Zugriff auf dieses Gespräch' : 'Datei geteilt mit'}</strong>
+      {!data ? <p className="muted">Freigaben werden geladen …</p> : shares.length ? shares.map((person: any) => <div className="share-row" key={person.user_id}><span>{person.username}</span>{isOwner && <button className="quiet" disabled={busy} onClick={() => void remove(person.user_id)}>Entfernen</button>}</div>) : <p className="muted">Noch keine weiteren Nutzer.</p>}
+    </div>
+    {!isOwner && data && target.kind === 'chat' && <button className="danger" disabled={busy} onClick={() => void leave()}>Geteiltes Gespräch verlassen</button>}
+  </Modal>;
+}
+function SharedFilesModal({ close, useFile }: { close: () => void; useFile: (id: string) => void }) {
+  const [files, setFiles] = useState<any[]>([]), [error, setError] = useState(''), [busy, setBusy] = useState<string | null>(null);
+  useEffect(() => { void api<any[]>('/shared-files').then(setFiles).catch((e) => setError((e as Error).message)); }, []);
+  return <Modal title="Mit mir geteilte Dateien" close={close}>
+    {error && <p className="error" role="alert">{error}</p>}
+    {files.length ? <div className="share-list">{files.map((file) => <div className="shared-file-row" key={file.id}>
+      <span><strong>{file.name || 'Datei'}</strong><small>Geteilt von {file.shared_by} · {(file.bytes / 1024).toFixed(0)} KB</small></span>
+      <a className="quiet" href={'/api/files/' + file.id + '?download=1'} download aria-label={`${file.name} herunterladen`}><Download size={15} /></a>
+      <button className="secondary" onClick={() => useFile(file.id)}>In Chat übernehmen</button>
+      <button className="quiet" disabled={busy === file.id} title="Freigabe verlassen" onClick={async () => {
+        setBusy(file.id); setError('');
+        try { await api(`/files/${file.id}/shares/me`, 'DELETE'); setFiles((current) => current.filter((item) => item.id !== file.id)); }
+        catch (e) { setError((e as Error).message); }
+        finally { setBusy(null); }
+      }}>Freigabe verlassen</button>
+    </div>)}</div> : <p className="muted">Es wurden noch keine Dateien mit dir geteilt.</p>}
+  </Modal>;
+}
 function normalizeMath(text: string) {
   return text
     .replace(/\\\[\s*([\s\S]*?)\s*\\\]/g, (_, formula) => `\n\n$$\n${formula}\n$$\n\n`)
     .replace(/^\s*\[\s*((?=[^\n]*(?:\\|=|\^|_))[^\n]+?)\s*\]\s*$/gm, (_, formula) => `$$\n${formula}\n$$`);
 }
-function RenderMessage({ m, zoom, chatId }: { m: Message; zoom: (id: string) => void; chatId: string }) {
+type SpeechRecognitionLike = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onstart: (() => void) | null;
+  onresult: ((event: any) => void) | null;
+  onerror: ((event: any) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+};
+function RenderMessage({ m, zoom, chatId, shareFile }: { m: Message; zoom: (id: string) => void; chatId: string; shareFile?: (id: string, name: string) => void }) {
   const text = normalizeMath(m.text);
   const workDownload = (href?: string) => {
     if (!href) return null;
@@ -684,9 +824,12 @@ function RenderMessage({ m, zoom, chatId }: { m: Message; zoom: (id: string) => 
                   />
                 </button>
               ) : null}
-              <a className="quiet" href={'/api/files/' + id + '?download=1'} download>
-                <Download size={14} /> {m.attachmentMeta?.[id]?.name || 'Herunterladen'}
-              </a>
+              <div className="attachment-actions">
+                <a className="quiet" href={'/api/files/' + id + '?download=1'} download>
+                  <Download size={14} /> {m.attachmentMeta?.[id]?.name || 'Herunterladen'}
+                </a>
+                {m.attachmentMeta?.[id]?.canShare && shareFile && <button className="quiet" onClick={() => shareFile(id, m.attachmentMeta?.[id]?.name || 'Datei')}><Share2 size={14} /> Teilen</button>}
+              </div>
             </div>
           ))}
         </div>
@@ -718,6 +861,12 @@ function App() {
     [admin, setAdmin] = useState(false),
     [superuser, setSuperuser] = useState(false),
     [gallery, setGallery] = useState(false),
+    [projectKnowledge, setProjectKnowledge] = useState<any | null>(null),
+    [shareTarget, setShareTarget] = useState<{ kind: 'chat' | 'file'; id: string; name: string } | null>(null),
+    [sharedFilesOpen, setSharedFilesOpen] = useState(false),
+    [voiceMode, setVoiceMode] = useState(false),
+    [voiceStatus, setVoiceStatus] = useState(''),
+    [voiceTranscript, setVoiceTranscript] = useState(''),
     [nav, setNav] = useState(false),
     [notice, setNotice] = useState(''),
     [online, setOnline] = useState(true),
@@ -737,7 +886,12 @@ function App() {
     active = useRef<string | null>(null),
     activeLocalTurn = useRef<{ chatId: string; turnId: string } | null>(null),
     pending = useRef<any>(null),
-    pendingBranch = useRef<any>(null);
+    pendingBranch = useRef<any>(null),
+    voiceModeRef = useRef(false),
+    recognitionRef = useRef<SpeechRecognitionLike | null>(null),
+    voiceTurnRef = useRef<string | null>(null),
+    startVoiceListeningRef = useRef<() => void>(() => {}),
+    voiceSendRef = useRef<(text: string) => void>(() => {});
   const refreshAuth = useCallback(async () => {
     try {
       const a = await api('/auth');
@@ -750,6 +904,17 @@ function App() {
   useEffect(() => {
     void refreshAuth();
     const out = () => {
+      voiceModeRef.current = false;
+      voiceTurnRef.current = null;
+      recognitionRef.current?.abort();
+      recognitionRef.current = null;
+      window.speechSynthesis?.cancel();
+      setVoiceMode(false);
+      setVoiceStatus('');
+      setVoiceTranscript('');
+      setProjectKnowledge(null);
+      setShareTarget(null);
+      setSharedFilesOpen(false);
       setAuth((a: any) => ({ ...a, authenticated: false }));
       setSnap(null);
       setList([]);
@@ -828,7 +993,11 @@ function App() {
             }
           }
         } catch (e) {
-          if (live) setError((e as Error).message);
+          if (live) {
+            const message = (e as Error).message;
+            setError(message);
+            if (message === 'Gespräch nicht gefunden.') { setSnap(null); setSelected(null); setTopics([]); }
+          }
         }
       } while (again && live);
       loading = false;
@@ -858,7 +1027,10 @@ function App() {
       t.style.height = Math.min(t.scrollHeight, 190) + 'px';
     }
   }, [draft]);
-  const running = snap?.turns.some((t) => ['starting', 'running'].includes(t.status)) || false;
+  const selectedChatIsOwner = !!snap && snap.chat.id === selected && snap.chat.is_owner !== 0;
+  const activeTurn = snap?.turns.find((t) => ['starting', 'running'].includes(t.status));
+  const running = !!activeTurn;
+  const canStopRunning = selectedChatIsOwner || activeTurn?.requested_by === auth?.user?.id;
   useEffect(() => {
     if (snap?.chat.provider) {
       setProvider(snap.chat.provider);
@@ -875,7 +1047,7 @@ function App() {
   }
   async function newChat() {
     await act(async () => {
-      const c = await api<Chat>('/chats', 'POST', { provider });
+      const c = await api<Chat>('/chats', 'POST', { provider, projectId: projectFilter || null });
       setSelected(c.id);
       setNav(false);
       setDraft('');
@@ -885,10 +1057,16 @@ function App() {
     });
   }
   async function createProject() {
-    const name = window.prompt('Name des Projekts');
+    const name = window.prompt('Name des Fachs oder Projekts');
     if (!name?.trim()) return;
     const instructions = window.prompt('Optionale Projektanweisungen für Codex', '') ?? '';
     await act(async () => { await api('/projects', 'POST', { name: name.trim(), instructions }); await refreshList(); });
+  }
+  function openProjectKnowledge(selectedProjectId = '') {
+    const projectId = selectedProjectId || projectFilter || (snap?.chat as any)?.project_id;
+    const project = projects.find((item) => item.id === projectId);
+    if (!project) { setError('Wähle zuerst ein Fach in der Projektliste oder ordne diesen Chat einem Fach zu.'); return; }
+    setProjectKnowledge(project);
   }
   async function addTopic() {
     if (!selected) return;
@@ -947,7 +1125,7 @@ function App() {
       throw Error('Das HEIC/HEIF-Foto konnte auf diesem Gerät nicht lokal in JPEG konvertiert werden. Bitte es als JPEG teilen oder erneut auswählen.');
     }
   }
-  async function runLocalGemini(chatId: string, turnId: string, chat: Chat, text: string, fileIds: string[], useResearch: boolean) {
+  async function runLocalGemini(chatId: string, turnId: string, chat: Chat, text: string, fileIds: string[], useResearch: boolean, projectContext = '') {
     const files: Array<{ name: string; mime: string; data: string }> = [];
     for (const id of fileIds) {
       const metaResponse = await fetch('/api/files/' + id + '?meta=1', { credentials: 'same-origin' });
@@ -966,7 +1144,7 @@ function App() {
       response = await fetch('http://127.0.0.1:34791/turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ chatId, turnId, text, files, deepResearch: useResearch, conversationId: chat.antigravity_conversation_id || '' }),
+        body: JSON.stringify({ chatId, turnId, text: text + projectContext, files, deepResearch: useResearch, conversationId: chat.antigravity_conversation_id || '' }),
         targetAddressSpace: 'loopback',
       } as RequestInit & { targetAddressSpace: 'loopback' });
     } catch {
@@ -987,31 +1165,49 @@ function App() {
       turnId, text: result.text || '', attachments: generated, conversationId: result.conversationId || '',
     });
   }
-  async function send() {
-    if (sending || running || uploading || (!draft.trim() && !attachments.length)) return;
+  async function send(textOverride?: string, fromVoice = false): Promise<boolean> {
+    const text = textOverride === undefined ? draft : textOverride;
+    if (sending || running || uploading || (!text.trim() && !attachments.length)) {
+      if (fromVoice) {
+        voiceTurnRef.current = null;
+        setVoiceStatus('Die laufende Antwort wird erst beendet …');
+      }
+      return false;
+    }
     setSending(true);
-    await act(async () => {
+    setError('');
+    const expectSpokenReply = fromVoice || voiceModeRef.current;
+    if (expectSpokenReply) {
+      voiceTurnRef.current = 'pending';
+      setVoiceStatus('Die Nachricht wird gesendet …');
+      recognitionRef.current?.stop();
+    }
+    try {
       let cid = selected;
       let chat: Chat;
       if (!cid) {
-        chat = await api<Chat>('/chats', 'POST', { provider });
+        chat = await api<Chat>('/chats', 'POST', { provider, projectId: projectFilter || null });
         cid = chat.id;
         setSelected(cid);
       } else chat = snap?.chat.id === cid ? snap.chat : await api<Chat>('/chats/' + cid);
-      const body = { text: draft, attachments, deepResearch };
+      let projectContext = '';
+      if (chat.provider === 'antigravity' && chat.project_id)
+        projectContext = (await api<{ context: string }>('/chats/' + cid + '/project-context', 'POST', { query: text })).context;
+      const body = { text, attachments, deepResearch };
       const signature = JSON.stringify({ cid, ...body });
       if (pending.current?.signature !== signature)
         pending.current = { signature, key: crypto.randomUUID() };
       if (chat.provider === 'antigravity') {
         const turn = await api<any>('/chats/' + cid + '/send-local', 'POST', { ...body, key: pending.current.key });
+        if (expectSpokenReply) voiceTurnRef.current = turn.id;
         activeLocalTurn.current = { chatId: cid, turnId: turn.id };
         try {
           setSnap(await api('/chats/' + cid));
-          await runLocalGemini(cid, turn.id, chat, draft, attachments, deepResearch);
+          await runLocalGemini(cid, turn.id, chat, text, attachments, deepResearch, projectContext);
         } catch (error) {
           if (activeLocalTurn.current?.turnId !== turn.id) {
             pending.current = null;
-            return;
+            return false;
           }
           await api('/chats/' + cid + '/complete-local', 'POST', {
             turnId: turn.id, text: '', attachments: [], conversationId: '', error: (error as Error).message,
@@ -1021,7 +1217,8 @@ function App() {
           activeLocalTurn.current = null;
         }
       } else {
-        await api('/chats/' + cid + '/send', 'POST', { ...body, key: pending.current.key });
+        const turn = await api<any>('/chats/' + cid + '/send', 'POST', { ...body, key: pending.current.key });
+        if (expectSpokenReply) voiceTurnRef.current = turn.id;
       }
       pending.current = null;
       setDraft('');
@@ -1029,9 +1226,172 @@ function App() {
       setFollow(true);
       setSnap(await api('/chats/' + cid));
       await refreshList();
-    });
-    setSending(false);
+      return true;
+    } catch (e) {
+      setError((e as Error).message);
+      if (expectSpokenReply) {
+        voiceTurnRef.current = null;
+        if (voiceModeRef.current) setTimeout(() => startVoiceListeningRef.current(), 500);
+      }
+      return false;
+    } finally {
+      setSending(false);
+    }
   }
+  function startVoiceListening() {
+    if (!voiceModeRef.current || recognitionRef.current) return;
+    const Recognition = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!Recognition) {
+      setVoiceMode(false); voiceModeRef.current = false; setVoiceStatus('');
+      setError('Dein Browser unterstützt keine Spracheingabe. Verwende Chrome oder Edge oder nutze weiterhin das Textfeld.');
+      return;
+    }
+    const recognition = new Recognition() as SpeechRecognitionLike;
+    recognitionRef.current = recognition;
+    recognition.lang = 'de-DE';
+    recognition.continuous = false;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+    recognition.onstart = () => setVoiceStatus('Ich höre zu …');
+    recognition.onresult = (event: any) => {
+      let finalText = '', partialText = '';
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        if (result.isFinal) finalText += result[0]?.transcript || '';
+        else partialText += result[0]?.transcript || '';
+      }
+      const visibleText = (finalText || partialText).trim();
+      if (visibleText) { setVoiceTranscript(visibleText); setDraft(visibleText); }
+      if (finalText.trim() && voiceTurnRef.current === null) {
+        voiceTurnRef.current = 'pending';
+        setVoiceStatus('Sende deine Frage …');
+        recognition.stop();
+        voiceSendRef.current(finalText.trim());
+      }
+    };
+    recognition.onerror = (event: any) => {
+      if (event.error === 'not-allowed' || event.error === 'service-not-allowed') {
+        voiceModeRef.current = false; setVoiceMode(false); setVoiceStatus('');
+        setError('Mikrofonzugriff wurde blockiert. Erlaube dem Browser den Mikrofonzugriff für diese Website.');
+      } else if (event.error !== 'no-speech' && event.error !== 'aborted') {
+        voiceModeRef.current = false; setVoiceMode(false); voiceTurnRef.current = null;
+        setVoiceStatus('Spracherkennung nicht verfügbar.');
+        setError(`Spracherkennung: ${event.error || 'Fehler'}. Du kannst weiterhin tippen.`);
+      }
+    };
+    recognition.onend = () => {
+      if (recognitionRef.current === recognition) recognitionRef.current = null;
+      if (voiceModeRef.current && voiceTurnRef.current === null)
+        setTimeout(() => startVoiceListeningRef.current(), 500);
+    };
+    try { recognition.start(); }
+    catch (e) {
+      recognitionRef.current = null;
+      voiceModeRef.current = false; setVoiceMode(false);
+      setVoiceStatus('');
+      setError((e as Error).message || 'Das Mikrofon konnte nicht gestartet werden.');
+    }
+  }
+  function speakAssistant(text: string) {
+    const synthesis = window.speechSynthesis;
+    if (!voiceModeRef.current || !text.trim()) {
+      voiceTurnRef.current = null;
+      if (voiceModeRef.current) startVoiceListeningRef.current();
+      return;
+    }
+    const clean = text
+      .replace(/```[\s\S]*?```/g, ' Codebeispiel ausgelassen. ')
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+      .replace(/https?:\/\/\S+/g, '')
+      .replace(/<[^>]*>/g, ' ')
+      .replace(/[>*_~#`|]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const pieces: string[] = [];
+    let remaining = clean;
+    while (remaining.length > 1_500) {
+      let split = remaining.lastIndexOf(' ', 1_500);
+      if (split < 500) split = 1_500;
+      pieces.push(remaining.slice(0, split).trim());
+      remaining = remaining.slice(split).trim();
+    }
+    if (remaining) pieces.push(remaining);
+    if (!pieces.length) { voiceTurnRef.current = null; startVoiceListeningRef.current(); return; }
+    synthesis.cancel();
+    let index = 0;
+    const next = () => {
+      if (!voiceModeRef.current) return;
+      const utterance = new SpeechSynthesisUtterance(pieces[index]);
+      utterance.lang = 'de-DE';
+      const germanVoice = synthesis.getVoices().find((voice) => voice.lang.toLowerCase().startsWith('de'));
+      if (germanVoice) utterance.voice = germanVoice;
+      utterance.onstart = () => setVoiceStatus('Die KI spricht … Tippe aufs Mikrofon zum Unterbrechen.');
+      utterance.onend = () => {
+        index += 1;
+        if (index < pieces.length) next();
+        else { voiceTurnRef.current = null; setVoiceStatus('Ich höre wieder zu …'); startVoiceListeningRef.current(); }
+      };
+      utterance.onerror = () => {
+        voiceTurnRef.current = null;
+        if (voiceModeRef.current) { setVoiceStatus('Ich höre wieder zu …'); startVoiceListeningRef.current(); }
+      };
+      synthesis.speak(utterance);
+    };
+    next();
+  }
+  function toggleVoiceMode() {
+    if (voiceModeRef.current && voiceStatus.startsWith('Die KI spricht')) {
+      voiceTurnRef.current = null;
+      window.speechSynthesis?.cancel();
+      setVoiceStatus('Ich höre zu …');
+      startVoiceListeningRef.current();
+      return;
+    }
+    if (voiceModeRef.current) {
+      voiceModeRef.current = false; setVoiceMode(false); voiceTurnRef.current = null;
+      recognitionRef.current?.abort(); recognitionRef.current = null;
+      window.speechSynthesis?.cancel(); setVoiceStatus(''); setVoiceTranscript('');
+      return;
+    }
+    if (sending || running || uploading) {
+      setError('Starte den Sprachmodus, sobald die laufende Antwort beendet ist.');
+      return;
+    }
+    if (!('speechSynthesis' in window)) { setError('Dein Browser unterstützt keine Sprachausgabe.'); return; }
+    voiceModeRef.current = true; setVoiceMode(true); voiceTurnRef.current = null; setError('');
+    setVoiceTranscript(''); setVoiceStatus('Mikrofon wird geöffnet …');
+    startVoiceListeningRef.current();
+  }
+  startVoiceListeningRef.current = startVoiceListening;
+  voiceSendRef.current = (spokenText) => { void send(spokenText, true); };
+  useEffect(() => {
+    if (!voiceMode || !snap) return;
+    const expectedTurn = voiceTurnRef.current;
+    if (!expectedTurn || expectedTurn === 'pending') return;
+    const turn = snap.turns.find((item) => item.id === expectedTurn);
+    if (!turn) return;
+    if (turn.status === 'failed' || turn.status === 'interrupted') {
+      voiceTurnRef.current = null;
+      setVoiceStatus('Ich höre wieder zu …');
+      startVoiceListeningRef.current();
+      return;
+    }
+    if (turn.status !== 'completed') return;
+    voiceTurnRef.current = null;
+    const reply = snap.messages.find((item) => item.turn_id === expectedTurn && item.role !== 'user');
+    if (reply?.text) { voiceTurnRef.current = 'speaking'; speakAssistant(reply.text); }
+    else { voiceTurnRef.current = null; setVoiceStatus('Ich höre wieder zu …'); startVoiceListeningRef.current(); }
+  }, [voiceMode, snap]);
+  useEffect(() => {
+    if (!voiceMode || sending || running || uploading || recognitionRef.current || voiceTurnRef.current !== null) return;
+    const timer = setTimeout(() => startVoiceListeningRef.current(), 400);
+    return () => clearTimeout(timer);
+  }, [voiceMode, sending, running, uploading, voiceStatus]);
+  useEffect(() => () => {
+    voiceModeRef.current = false;
+    recognitionRef.current?.abort();
+    window.speechSynthesis?.cancel();
+  }, []);
   async function branch(m: Message, text: string) {
     setSending(true);
     await act(async () => {
@@ -1049,6 +1409,27 @@ function App() {
       await refreshList();
     });
     setSending(false);
+  }
+  function shareFile(id: string, name: string) {
+    setShareTarget({ kind: 'file', id, name });
+  }
+  async function useSharedFile(id: string) {
+    try {
+      if (!selected) {
+        const chat = await api<Chat>('/chats', 'POST', { provider, projectId: projectFilter || null });
+        setSelected(chat.id);
+        setAttachments([id]);
+        setDraft('');
+        setNav(false);
+        pending.current = null;
+        await refreshList();
+      } else {
+        setAttachments((current) => current.includes(id) ? current : [...current, id]);
+      }
+      setSharedFilesOpen(false);
+    } catch (e) {
+      setError((e as Error).message);
+    }
   }
   if (!auth) return <div className="loading">{error || 'Chat wird geöffnet …'}</div>;
   if (!auth.authenticated) return <Login configured={auth.configured} done={refreshAuth} />;
@@ -1081,6 +1462,7 @@ function App() {
           <Plus size={19} /> Neues Gespräch
         </button>
         <button className="quiet archive-filter" onClick={() => setGallery(true)}>Bildgalerie</button>
+        <button className="quiet archive-filter shared-files-open" onClick={() => setSharedFilesOpen(true)}><FolderOpen size={15} /> Mit mir geteilte Dateien</button>
         <label className="search">
           <Search size={17} />
           <input
@@ -1096,6 +1478,7 @@ function App() {
             {projects.map((p) => <option value={p.id} key={p.id}>{p.name} ({p.chats})</option>)}
           </select>
           <button className="quiet" onClick={() => void createProject()}><Plus size={15} /> Projekt</button>
+          <button className="quiet knowledge-open" aria-label="Fachwissen verwalten" title="Dateien für dieses Fach verwalten" disabled={!projectFilter && !(selectedChatIsOwner && (snap?.chat as any)?.project_id)} onClick={() => openProjectKnowledge()}><BookOpen size={15} /></button>
         </div>
         <button className="quiet archive-filter" onClick={() => setShowArchived((v) => !v)}>{showArchived ? 'Aktuelle Chats' : 'Archiv'}</button>
         <div className="project-controls">
@@ -1117,7 +1500,7 @@ function App() {
               }}
             >
               <MessageSquare size={16} />
-              <span>{c.title}<small>{c.provider === 'antigravity' ? 'Gemini' : 'ChatGPT'}{(c as any).project_name ? ' · ' + (c as any).project_name : ''}{(c as any).tags?.length ? ' · ' + (c as any).tags.join(', ') : ''}</small></span>
+              <span>{c.title}<small>{c.is_owner === 0 ? `Geteilt von ${c.shared_by || c.owner_username} · ` : ''}{c.provider === 'antigravity' ? 'Gemini' : 'ChatGPT'}{c.project_name ? ' · ' + c.project_name : ''}{(c as any).tags?.length ? ' · ' + (c as any).tags.join(', ') : ''}</small></span>
               {c.parent_id && <GitBranch size={13} />}
             </button>
           ))}
@@ -1132,7 +1515,7 @@ function App() {
             <Settings size={18} /> Einstellungen
           </button>
           <div className="private-label">
-            <ShieldCheck size={15} /> Nur für dich{' '}
+            <ShieldCheck size={15} /> Persönlicher Bereich{' '}
             <button
               className="icon"
               aria-label={dark ? 'Helle Ansicht' : 'Dunkle Ansicht'}
@@ -1154,6 +1537,7 @@ function App() {
           </button>
           <div className="chat-heading">
             <strong>{snap?.chat.title || 'Ein neuer Gedanke'}</strong>
+            {snap?.chat.id === selected && snap.chat.is_owner === 0 && <small className="shared-chat-label">Geteilt von {snap.chat.shared_by || snap.chat.owner_username}</small>}
             {topics.length > 0 && <small className="topic-row">{topics.map((topic) => <span key={topic.id}>{topic.name}</span>)}</small>}
             <span>
               <i className={online ? 'dot good' : 'dot'} />
@@ -1167,15 +1551,20 @@ function App() {
           {selected && (
             <div className="header-actions">
               <button className="icon" aria-label="Thema hinzufügen" onClick={() => void addTopic()}>#</button>
-              <button className="icon" aria-label="Projekt zuordnen" onClick={() => void assignProject()}>P</button>
-              <button className="icon" aria-label="Tag hinzufügen" onClick={() => void addTag()}>T</button>
+              {selectedChatIsOwner && <button className="icon" aria-label="Projekt zuordnen" onClick={() => void assignProject()}>P</button>}
+              {selectedChatIsOwner && <button className="icon" aria-label="Fachwissen verwalten" title="Dateien für dieses Fach verwalten" disabled={!(snap?.chat as any)?.project_id} onClick={() => openProjectKnowledge((snap?.chat as any)?.project_id)}><BookOpen size={17} /></button>}
+              {selectedChatIsOwner && <button className="icon" aria-label="Tag hinzufügen" onClick={() => void addTag()}>T</button>}
               <button className="icon" aria-label="Themen vorschlagen" onClick={() => selected && act(async () => { setTopics(await api('/chats/' + selected + '/topics/suggest', 'POST')); })}>✦</button>
-              <button className="icon" aria-label="Favorit umschalten" onClick={() => selected && act(async () => { await api('/chats/' + selected, 'PATCH', { favorite: !(snap?.chat as any).favorited_at }); setSnap(await api('/chats/' + selected)); await refreshList(); })}>★</button>
-              <button className="icon" aria-label="Projektaufgabe hinzufügen" onClick={() => void addTask()}>✓</button>
+              {selectedChatIsOwner && <button className="icon" aria-label="Favorit umschalten" onClick={() => selected && act(async () => { await api('/chats/' + selected, 'PATCH', { favorite: !(snap?.chat as any).favorited_at }); setSnap(await api('/chats/' + selected)); await refreshList(); })}>★</button>}
+              {selectedChatIsOwner && <button className="icon" aria-label="Projektaufgabe hinzufügen" onClick={() => void addTask()}>✓</button>}
+              {snap?.chat.id === selected && <button className="icon" aria-label="Gespräch teilen oder Freigabe verlassen" title="Gespräch teilen" onClick={() => {
+                if (!selected || !snap) return;
+                setShareTarget({ kind: 'chat', id: selected, name: snap.chat.title });
+              }}><Share2 size={17} /></button>}
               <a className="icon" aria-label="Chat als Markdown herunterladen" href={'/api/chats/' + selected + '/export/markdown'} download><Download size={17} /></a>
               <a className="icon" aria-label="Chat als PDF herunterladen" href={'/api/chats/' + selected + '/export/pdf'} download>PDF</a>
               <a className="icon" aria-label="Chat und Bilder als ZIP herunterladen" href={'/api/chats/' + selected + '/export/zip'} download>ZIP</a>
-              <button
+              {selectedChatIsOwner && <button
                 className="icon"
                 aria-label="Gespräch umbenennen"
                 onClick={() => {
@@ -1184,8 +1573,9 @@ function App() {
                 }}
               >
                 <Pencil size={17} />
-              </button>
-              {(snap?.chat as any)?.deleted_at ? <button className="icon" aria-label="Gespräch wiederherstellen" onClick={() => selected && act(async () => { await api('/chats/' + selected + '/restore', 'POST'); setSnap(await api('/chats/' + selected)); await refreshList(); })}><RotateCcw size={17} /></button> : <button className="icon" aria-label="Gespräch löschen" onClick={() => setDeleting(true)}><Trash2 size={17} /></button>}
+              </button>}
+              {selectedChatIsOwner && ((snap?.chat as any)?.deleted_at ? <button className="icon" aria-label="Gespräch wiederherstellen" onClick={() => selected && act(async () => { await api('/chats/' + selected + '/restore', 'POST'); setSnap(await api('/chats/' + selected)); await refreshList(); })}><RotateCcw size={17} /></button> : <button className="icon" aria-label="Gespräch löschen" onClick={() => setDeleting(true)}><Trash2 size={17} /></button>)}
+              {!selectedChatIsOwner && snap?.chat.id === selected && <button className="icon" aria-label="Geteiltes Gespräch verlassen" onClick={() => setDeleting(true)}><LogOut size={17} /></button>}
             </div>
           )}
         </header>
@@ -1237,7 +1627,7 @@ function App() {
                 <article className={'message ' + m.role} key={m.id}>
                   <div className="message-label">
                     {m.role === 'user' ? (
-                      'DU'
+                      m.sender_username && m.sender_username !== auth.user?.username ? m.sender_username : 'DU'
                     ) : (
                       <>
                         <span className="mini-mark">A</span> ASSISTENT
@@ -1247,7 +1637,7 @@ function App() {
                       <span className="research-badge">Tiefenrecherche</span>
                     )}
                   </div>
-                  <RenderMessage m={m} zoom={setZoom} chatId={snap.chat.id} />
+                  <RenderMessage m={m} zoom={setZoom} chatId={snap.chat.id} shareFile={shareFile} />
                   <div className="message-actions">
                     <CopyButton text={m.text} />
                     {m.role === 'user' ? (
@@ -1320,6 +1710,13 @@ function App() {
               void upload(e.dataTransfer.files);
             }}
           >
+            {voiceMode && (
+              <div className="voice-status" role="status" aria-live="polite">
+                <strong>{voiceStatus || 'Sprachmodus aktiv'}</strong>
+                {voiceTranscript && <span>{voiceTranscript}</span>}
+                <small>Die Spracheingabe läuft über die Spracherkennung deines Browsers. Je nach Gerät kann Audio an dessen Spracherkennungsdienst übertragen werden.</small>
+              </div>
+            )}
             <div className="research-control">
               <label className="provider-control">
                 <span>Modell für neue Chats</span>
@@ -1412,6 +1809,13 @@ function App() {
                   <Camera size={20} />
                 </button>
                 <button className="icon" aria-label="Dokument anhängen" disabled={uploading} onClick={() => documentInput.current?.click()}><Paperclip size={16} /></button>
+                <button
+                  className={'icon voice-toggle' + (voiceMode ? ' active' : '')}
+                  aria-label={voiceMode ? (voiceStatus.startsWith('Die KI spricht') ? 'Antwort unterbrechen und sprechen' : 'Sprachmodus beenden') : 'Sprachmodus starten'}
+                  aria-pressed={voiceMode}
+                  title={voiceMode ? (voiceStatus.startsWith('Die KI spricht') ? 'Antwort unterbrechen und sprechen' : 'Sprachmodus beenden') : 'Mit der KI sprechen'}
+                  onClick={toggleVoiceMode}
+                ><Mic size={19} /></button>
                 <span className="upload-note">
                   {uploading ? 'Anhang wird geprüft …' : 'Text, Bilder, Videos & Dokumente'}
                 </span>
@@ -1420,6 +1824,8 @@ function App() {
                 <button
                   className="send"
                   aria-label="Antwort stoppen"
+                  title={!canStopRunning ? 'Nur der Absender oder Besitzer kann diese Antwort stoppen.' : undefined}
+                  disabled={!canStopRunning}
                   onClick={() =>
                     act(async () => {
                       const localTurn = activeLocalTurn.current;
@@ -1443,7 +1849,7 @@ function App() {
                   className="send"
                   aria-label="Nachricht senden"
                   disabled={sending || uploading || (!draft.trim() && !attachments.length)}
-                  onClick={send}
+                  onClick={() => void send()}
                 >
                   <ArrowUp size={22} />
                 </button>
@@ -1468,7 +1874,7 @@ function App() {
             e.target.value = '';
           }}
         />
-        <input hidden ref={documentInput} type="file" accept=".pdf,.docx,.xlsx,.csv,.txt,.mp4,.mov,.webm,.avi,video/mp4,video/quicktime,video/webm,video/x-msvideo" multiple onChange={(e) => { void upload(e.target.files); e.target.value = ''; }} />
+        <input hidden ref={documentInput} type="file" accept=".pdf,.docx,.pptx,.xlsx,.csv,.txt,.mp4,.mov,.webm,.avi,video/mp4,video/quicktime,video/webm,video/x-msvideo" multiple onChange={(e) => { void upload(e.target.files); e.target.value = ''; }} />
         <input
           hidden
           ref={cameraInput}
@@ -1539,28 +1945,34 @@ function App() {
         </Modal>
       )}
       {deleting && (
-        <Modal title="Gespräch löschen?" close={() => setDeleting(false)}>
-          <p>
-            Das Gespräch wird aus deinem App-Verlauf entfernt. Vorhandene Gesprächszweige bleiben
-            erhalten. Codex-Protokolle und Bilddateien verbleiben bis zur Datenbereinigung im
-            privaten Datenverzeichnis.
-          </p>
+        <Modal title={snap?.chat.is_owner === 0 ? 'Geteiltes Gespräch verlassen?' : 'Gespräch löschen?'} close={() => setDeleting(false)}>
+          <p>{snap?.chat.is_owner === 0
+            ? 'Du verlässt die Freigabe und verlierst den Zugriff. Das Gespräch und der Verlauf bleiben beim Besitzer erhalten.'
+            : 'Das Gespräch wird aus deinem App-Verlauf entfernt. Vorhandene Gesprächszweige bleiben erhalten. Codex-Protokolle und Bilddateien verbleiben bis zur Datenbereinigung im privaten Datenverzeichnis.'}</p>
           <button
             className="danger"
-            disabled={running}
+            disabled={running && snap?.chat.is_owner !== 0}
             onClick={() =>
               act(async () => {
                 await api('/chats/' + selected, 'DELETE');
                 setSelected(null);
+                setSnap(null);
+                setTopics([]);
                 setDeleting(false);
                 await refreshList();
               })
             }
           >
-            {running ? 'Zuerst laufende Antwort stoppen' : 'Aus App-Verlauf löschen'}
+            {running && snap?.chat.is_owner !== 0 ? 'Zuerst laufende Antwort stoppen' : snap?.chat.is_owner === 0 ? 'Freigabe verlassen' : 'Aus App-Verlauf löschen'}
           </button>
         </Modal>
       )}
+      {projectKnowledge && <ProjectKnowledgeModal project={projectKnowledge} close={() => setProjectKnowledge(null)} shareFile={shareFile} />}
+      {shareTarget && <ShareManagerModal target={shareTarget} close={() => setShareTarget(null)} changed={(left) => {
+        if (left && shareTarget.kind === 'chat' && shareTarget.id === selected) { setSelected(null); setSnap(null); setTopics([]); }
+        void refreshList();
+      }} />}
+      {sharedFilesOpen && <SharedFilesModal close={() => setSharedFilesOpen(false)} useFile={useSharedFile} />}
     </div>
   );
 }

@@ -7,6 +7,7 @@ import type { Rpc } from './codex.js';
 import type { Config } from './config.js';
 import { Artifacts } from './artifacts.js';
 import { currentModelCapabilities, fastModeServiceTier } from './model-capabilities.js';
+import { extractDocumentText, selectProjectContext } from './project-knowledge.js';
 
 const deepResearchIdleTimeoutMs = 6 * 60 * 60 * 1000;
 const fail = (message: string, status = 400) => Object.assign(Error(message), { status });
@@ -55,12 +56,64 @@ export class Chats extends EventEmitter {
   work(id: string) {
     return path.join(this.cfg.work, id);
   }
-  private async options(id: string) {
+  canUseArtifact(artifactId: string, userId: string, chatId: string) {
+    if (!this.store.chat(chatId, userId)) return false;
+    if (this.artifacts.record(artifactId, userId)) return true;
+    if (this.store.get('SELECT artifact_id FROM artifact_shares WHERE artifact_id=? AND user_id=?', artifactId, userId)) return true;
+    return !!this.store.get(
+      `SELECT 1 FROM messages m,json_each(m.attachments) j
+        WHERE m.chat_id=? AND j.value=? LIMIT 1`,
+      chatId,
+      artifactId,
+    ) && !!this.artifacts.record(artifactId);
+  }
+  async projectContextForChat(chatId: string, query: string, userId?: string) {
+    const chat = this.store.chat(chatId, userId);
+    if (!chat?.project_id) return '';
+    const requesterId = userId || chat.user_id || '';
+    const project = this.store.get<{ id: string }>(
+      'SELECT id FROM projects WHERE id=? AND user_id=? AND archived_at IS NULL',
+      chat.project_id,
+      requesterId,
+    );
+    if (!project) return '';
+    const references = this.store.all<{ name: string; artifact_id: string; original_name: string | null; bytes: number }>(
+      `SELECT pf.name,pf.artifact_id,a.original_name,a.bytes
+         FROM project_files pf JOIN artifacts a ON a.id=pf.artifact_id
+         JOIN projects p ON p.id=pf.project_id
+        WHERE pf.project_id=? AND p.user_id=? ORDER BY pf.created_at DESC`,
+      project.id,
+      requesterId,
+    );
+    const files: Array<{ name: string; text: string }> = [];
+    for (const reference of references.slice(0, 40)) {
+      if (reference.bytes > 32 * 1024 * 1024) continue;
+      let cached = this.store.get<{ text: string; error: string | null }>(
+        'SELECT text,error FROM artifact_text WHERE artifact_id=?', reference.artifact_id,
+      );
+      if (!cached) {
+        try {
+          const name = reference.original_name || reference.name;
+          const text = await extractDocumentText(this.artifacts.file(reference.artifact_id, false), name);
+          this.store.run('INSERT OR REPLACE INTO artifact_text(artifact_id,text,error,updated_at) VALUES (?,?,NULL,?)', reference.artifact_id, text, Date.now());
+          cached = { text, error: null };
+        } catch (error) {
+          const message = (error as Error).message.slice(0, 300);
+          this.store.run('INSERT OR REPLACE INTO artifact_text(artifact_id,text,error,updated_at) VALUES (?,?,?,?)', reference.artifact_id, '', message, Date.now());
+          cached = { text: '', error: message };
+        }
+      }
+      if (cached.text) files.push({ name: reference.original_name || reference.name, text: cached.text });
+    }
+    return selectProjectContext(files, query);
+  }
+  private async options(id: string, userId?: string) {
     const cwd = this.work(id);
     await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
     const projectInstructions = this.store.get<{ instructions: string }>(
-      'SELECT p.instructions FROM projects p JOIN chats c ON c.project_id=p.id WHERE c.id=?',
+      'SELECT p.instructions FROM projects p JOIN chats c ON c.project_id=p.id WHERE c.id=? AND p.user_id=?',
       id,
+      userId || this.store.chat(id)?.user_id || '',
     )?.instructions;
     return {
       cwd,
@@ -145,7 +198,7 @@ export class Chats extends EventEmitter {
         throw fail('Dein Stundenlimit für Modellanfragen ist erreicht. Bitte später erneut versuchen.', 429);
       const parallel = this.store.get<{ n: number }>(
         `SELECT COUNT(*) n FROM turns t JOIN chats c ON c.id=t.chat_id
-         WHERE c.user_id=? AND t.chat_id<>? AND t.status IN ('starting','running')`, userId, chatId,
+         WHERE COALESCE(t.requested_by,c.user_id)=? AND t.chat_id<>? AND t.status IN ('starting','running')`, userId, chatId,
       )!.n;
       if (parallel >= user.parallel_turn_limit)
         throw fail('Die maximale Zahl gleichzeitig laufender Antworten für dieses Konto ist erreicht.', 429);
@@ -163,10 +216,13 @@ export class Chats extends EventEmitter {
       )
     )
       throw fail('In diesem Gespräch läuft bereits eine Antwort.', 409);
+    for (const artifactId of attachments)
+      if (!userId || !this.canUseArtifact(artifactId, userId, chatId))
+        throw fail('Eine angehängte Datei ist nicht verfügbar.', 404);
     const id = randomUUID();
     this.store.db.transaction(() => {
       this.store.run(
-        'INSERT INTO turns(id,chat_id,request_key,request_hash,codex_id,status,error,created_at,research_mode) VALUES (?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO turns(id,chat_id,request_key,request_hash,codex_id,status,error,created_at,research_mode,requested_by) VALUES (?,?,?,?,?,?,?,?,?,?)',
         id,
         chatId,
         key,
@@ -176,6 +232,7 @@ export class Chats extends EventEmitter {
         null,
         Date.now(),
         deepResearch ? 1 : 0,
+        userId || chat.user_id || null,
       );
       // Persist message and request atomically before invoking the remote model.
       const ordinal = this.store.get<{ n: number }>(
@@ -183,7 +240,7 @@ export class Chats extends EventEmitter {
         chatId,
       )!.n;
       this.store.run(
-        'INSERT INTO messages VALUES (?,?,?,?,?,?,?)',
+        'INSERT INTO messages(id,chat_id,turn_id,role,text,attachments,ordinal,sender_user_id) VALUES (?,?,?,?,?,?,?,?)',
         randomUUID(),
         chatId,
         id,
@@ -191,6 +248,7 @@ export class Chats extends EventEmitter {
         text,
         JSON.stringify(attachments),
         ordinal,
+        userId || chat.user_id || null,
       );
       if (chat.title === 'Neue Unterhaltung')
         this.store.run(
@@ -228,10 +286,12 @@ export class Chats extends EventEmitter {
     error: string | undefined,
     userId?: string,
   ) {
-    const chat = this.store.chat(chatId, userId);
     const turn = this.store.get<Turn>('SELECT * FROM turns WHERE id=? AND chat_id=?', turnId, chatId);
+    const chat = this.store.chat(chatId, userId) || (turn?.requested_by === userId ? this.store.chat(chatId) : undefined);
     if (!chat || chat.provider !== 'antigravity' || !turn)
       throw fail('Gemini-Unterhaltung nicht gefunden.', 404);
+    if (userId && turn.requested_by && turn.requested_by !== userId)
+      throw fail('Diese Gemini-Antwort gehört zu einem anderen Konto.', 403);
     if (turn.status === 'completed' || turn.status === 'failed') return turn;
     if (turn.status !== 'running') throw fail('Diese Gemini-Antwort wurde bereits gestoppt.', 409);
     this.clearIdleTimer(turnId);
@@ -240,14 +300,14 @@ export class Chats extends EventEmitter {
       this.store.run("UPDATE turns SET status='failed',error=? WHERE id=?", 'Antigravity-CLI: ' + safe, turnId);
     } else {
       for (const artifactId of attachments)
-        if (!this.artifacts.record(artifactId, chat.user_id || undefined))
+        if (!this.artifacts.record(artifactId, userId))
           throw fail('Ein erzeugtes Bild wurde nicht gefunden.', 404);
       if (conversationId && conversationId.length <= 160)
         this.store.run('UPDATE chats SET antigravity_conversation_id=? WHERE id=?', conversationId, chatId);
       this.message(chatId, turnId, 'antigravity', text, true, attachments);
       this.store.run("UPDATE turns SET status='completed',error=NULL WHERE id=?", turnId);
-      if (attachments.length && chat.user_id)
-        this.store.run("INSERT INTO usage_events(user_id,kind,created_at) VALUES (?,'image',?)", chat.user_id, Date.now());
+      if (attachments.length && (userId || chat.user_id))
+        this.store.run("INSERT INTO usage_events(user_id,kind,created_at) VALUES (?,'image',?)", userId || chat.user_id, Date.now());
       this.store.run('UPDATE chats SET updated_at=? WHERE id=?', Date.now(), chatId);
     }
     this.publish(chatId);
@@ -263,12 +323,13 @@ export class Chats extends EventEmitter {
       const a = await this.rpc.request('account/read', { refreshToken: true });
       if (a.account?.type !== 'chatgpt')
         throw Error('Bitte zuerst in den Einstellungen mit ChatGPT anmelden.');
-      const opts = await this.options(t.chat_id);
+      const requesterId = t.requested_by || this.store.chat(t.chat_id)?.user_id || undefined;
+      const opts = await this.options(t.chat_id, requesterId);
       let chat = this.store.chat(t.chat_id)!;
-      const userPreferences = chat.user_id
+      const userPreferences = requesterId
         ? this.store.get<{ reasoning_effort: string; fast_mode: number; humanizer_enabled: number; clean_text_enabled: number }>(
             'SELECT reasoning_effort,fast_mode,humanizer_enabled,clean_text_enabled FROM user_preferences WHERE user_id=?',
-            chat.user_id,
+            requesterId,
           )
         : undefined;
       const selectedModel = this.store.setting('global_model') || this.cfg.model;
@@ -289,7 +350,8 @@ export class Chats extends EventEmitter {
         await this.rpc.request('thread/resume', { threadId: chat.thread_id, ...opts });
         this.loaded.add(chat.thread_id);
       }
-      const input: any[] = [{ type: 'text', text, text_elements: [] }];
+      const projectContext = await this.projectContextForChat(chat.id, text, requesterId);
+      const input: any[] = [{ type: 'text', text: text + projectContext, text_elements: [] }];
       if (userPreferences?.humanizer_enabled !== 0)
         input.push({
           type: 'skill',
@@ -309,12 +371,15 @@ export class Chats extends EventEmitter {
           path: path.join(this.cfg.codexHome, 'skills', 'deep-research', 'SKILL.md'),
         });
       for (const f of attachments) {
-        const artifact = this.artifacts.record(f, chat.user_id || undefined);
-        if (artifact?.mime === 'image/png') input.push({ type: 'localImage', path: await this.artifacts.input(f, opts.cwd, chat.user_id || undefined) });
+        const artifact = this.artifacts.record(f);
+        if (artifact?.mime === 'image/png') input.push({ type: 'localImage', path: await this.artifacts.input(f, opts.cwd) });
         else if (artifact) {
-          const raw = await fs.readFile(this.artifacts.file(f, false));
-          const extract = raw.toString('utf8').replace(/[^\S\r\n]+/g, ' ').slice(0, 24000);
-          input[0].text += `\n\n[Angehängtes Dokument: ${artifact.original_name || f}]\n${extract || '(Binärdokument; Inhalt kann nicht direkt extrahiert werden.)'}`;
+          try {
+            const extract = await extractDocumentText(this.artifacts.file(f, false), artifact.original_name || f);
+            input[0].text += `\n\n[Angehängtes Dokument: ${artifact.original_name || f}]\n${extract.slice(0, 24000)}`;
+          } catch (error) {
+            input[0].text += `\n\n[Angehängtes Dokument: ${artifact.original_name || f}]\nText konnte nicht extrahiert werden: ${(error as Error).message.slice(0, 240)}`;
+          }
         }
       }
       const state = this.store.get<Turn>('SELECT * FROM turns WHERE id=?', id)!;
@@ -351,6 +416,8 @@ export class Chats extends EventEmitter {
       chat,
     );
     if (!t) return;
+    if (userId && t.requested_by && t.requested_by !== userId && chatRecord.user_id !== userId)
+      throw fail('Nur der Absender oder Besitzer kann diese Antwort stoppen.', 403);
     this.clearIdleTimer(t.id);
     if (chatRecord.provider === 'antigravity') {
       this.store.run(
@@ -420,7 +487,7 @@ export class Chats extends EventEmitter {
         "INSERT OR REPLACE INTO capabilities VALUES ('webSearch',?)",
         Date.now(),
       );
-      const owner = this.store.chat(c.id)?.user_id;
+      const owner = t.requested_by || this.store.chat(c.id)?.user_id;
       if (owner)
         this.store.run("INSERT INTO usage_events(user_id,kind,created_at) VALUES (?,'webSearch',?)", owner, Date.now());
       this.publish(c.id, {
@@ -489,7 +556,7 @@ export class Chats extends EventEmitter {
         chat,
       )!.n;
       this.store.run(
-        'INSERT INTO messages VALUES (?,?,?,?,?,?,?)',
+        'INSERT INTO messages(id,chat_id,turn_id,role,text,attachments,ordinal,sender_user_id) VALUES (?,?,?,?,?,?,?,?)',
         id,
         chat,
         turn,
@@ -497,13 +564,14 @@ export class Chats extends EventEmitter {
         text,
         JSON.stringify(attachments),
         n,
+        this.store.get<Turn>('SELECT * FROM turns WHERE id=?', turn)?.requested_by || null,
       );
     }
   }
   private recordTokens(chatId: string, payload: any) {
     if (!payload.turnId || !payload.tokenUsage?.last) return;
     const turn = this.store.get<Turn>('SELECT * FROM turns WHERE chat_id=? AND codex_id=?', chatId, payload.turnId);
-    const userId = this.store.chat(chatId)?.user_id;
+    const userId = turn?.requested_by || this.store.chat(chatId)?.user_id;
     if (!turn || !userId) return;
     const usage = payload.tokenUsage.last;
     const number = (value: unknown) =>
@@ -552,9 +620,10 @@ export class Chats extends EventEmitter {
     if (existing && JSON.parse(existing.attachments).length) return;
     const chat = this.store.chat(chatId);
     if (!chat) return;
+    const userId = this.store.get<Turn>('SELECT * FROM turns WHERE id=?', turnId)?.requested_by || chat.user_id || undefined;
     try {
-      const artifact = await this.artifacts.generated(item, this.work(chatId), threadId, chat.user_id || undefined);
-      this.saveImportedImage(chatId, turnId, item.id, artifact, chat.user_id || undefined);
+      const artifact = await this.artifacts.generated(item, this.work(chatId), threadId, userId);
+      this.saveImportedImage(chatId, turnId, item.id, artifact, userId);
     } catch (initial) {
       // Some App-Server versions announce a completed image before its inline data is
       // hydrated. Read the already completed turn once; this never starts another turn.
@@ -564,8 +633,8 @@ export class Chats extends EventEmitter {
           .flatMap((turn: any) => turn.items || [])
           .find((candidate: any) => candidate.type === 'imageGeneration' && candidate.id === item.id);
         if (!complete) throw initial;
-        const artifact = await this.artifacts.generated(complete, this.work(chatId), threadId, chat.user_id || undefined);
-        this.saveImportedImage(chatId, turnId, item.id, artifact, chat.user_id || undefined);
+        const artifact = await this.artifacts.generated(complete, this.work(chatId), threadId, userId);
+        this.saveImportedImage(chatId, turnId, item.id, artifact, userId);
       } catch (recovery) {
         this.store.run('UPDATE turns SET error=? WHERE id=?', friendlyImage(recovery || initial), turnId);
       }
@@ -668,7 +737,7 @@ export class Chats extends EventEmitter {
     this.store.run('INSERT INTO operations VALUES (?,?,?,?)', key, signature, chat.id, 'starting');
     try {
       if (prev) {
-        const opts = await this.options(chat.id);
+        const opts = await this.options(chat.id, userId || undefined);
         const r = await this.rpc.request('thread/fork', {
           threadId: original.thread_id,
           lastTurnId: prev.codex_id,
@@ -689,7 +758,7 @@ export class Chats extends EventEmitter {
             tid = randomUUID();
             mapping.set(old.turn_id, tid);
             this.store.run(
-              'INSERT INTO turns(id,chat_id,request_key,request_hash,codex_id,status,error,created_at,research_mode) VALUES (?,?,?,?,?,?,?,?,?)',
+              'INSERT INTO turns(id,chat_id,request_key,request_hash,codex_id,status,error,created_at,research_mode,requested_by) VALUES (?,?,?,?,?,?,?,?,?,?)',
               tid,
               chat.id,
               randomUUID(),
@@ -699,10 +768,11 @@ export class Chats extends EventEmitter {
               ot.error,
               ot.created_at,
               ot.research_mode || 0,
+              ot.requested_by || null,
             );
           }
           this.store.run(
-            'INSERT INTO messages VALUES (?,?,?,?,?,?,?)',
+            'INSERT INTO messages(id,chat_id,turn_id,role,text,attachments,ordinal,sender_user_id) VALUES (?,?,?,?,?,?,?,?)',
             randomUUID(),
             chat.id,
             tid,
@@ -710,9 +780,13 @@ export class Chats extends EventEmitter {
             old.text,
             old.attachments,
             old.ordinal,
+            old.sender_user_id || null,
           );
-          for (const f of JSON.parse(old.attachments))
-            await this.artifacts.input(f, this.work(chat.id), chat.user_id || undefined);
+          for (const f of JSON.parse(old.attachments)) {
+            if (userId && original.user_id !== userId)
+              this.store.run('INSERT OR IGNORE INTO artifact_shares(artifact_id,user_id,shared_by,created_at) VALUES (?,?,?,?)', f, userId, original.user_id || userId, Date.now());
+            await this.artifacts.input(f, this.work(chat.id));
+          }
         }
       }
       await this.send(chat.id, key, text, JSON.parse(m.attachments), userId, !!sourceTurn?.research_mode);

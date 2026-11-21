@@ -19,7 +19,7 @@ const running = new Map();
 const maxRequestBytes = Number(process.env.ANTIGRAVITY_MAX_REQUEST_MB || 160) * 1024 * 1024;
 const allowedExtensions = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.mp4', '.mov', '.webm', '.avi',
-  '.pdf', '.txt', '.csv', '.docx', '.xlsx',
+  '.pdf', '.txt', '.csv', '.docx', '.pptx', '.xlsx',
 ]);
 
 function send(res, status, body) {
