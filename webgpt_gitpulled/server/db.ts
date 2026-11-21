@@ -298,7 +298,7 @@ export class Store {
         id,
       ).map((m) => {
         const attachments = JSON.parse(m.attachments) as string[];
-        const attachmentMeta: Record<string, { mime: string; name: string | null }> = {};
+        const attachmentMeta: Record<string, { mime: string; name: string | null; canShare?: boolean }> = {};
         for (const artifactId of attachments) {
           const artifact = this.get<{ mime: string; original_name: string | null; user_id: string | null }>(
             'SELECT mime,original_name,user_id FROM artifacts WHERE id=?', artifactId,
