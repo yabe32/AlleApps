@@ -280,6 +280,7 @@ function isGoogleLogin(pageUrl) {
 const supportedExtensions = new Set([
   '.pdf', '.doc', '.docx', '.docm', '.odt', '.rtf', '.txt', '.html', '.htm',
   '.xls', '.xlsx', '.xlsm', '.ods', '.ppt', '.pptx', '.pptm', '.odp',
+  '.png', '.jpg', '.jpeg',
 ]);
 
 function safeFileName(value) {
@@ -496,36 +497,6 @@ async function scanSharePointFolder(monitor) {
   }
 }
 
-async function waitForDownloadedFile(previousNames, suggestedFilename) {
-  const deadline = Date.now() + 120_000;
-  let lastCandidate = null;
-  let stablePolls = 0;
-  while (Date.now() < deadline) {
-    const names = await fs.readdir(DOWNLOAD_DIR);
-    const candidates = names.filter((name) =>
-      !name.endsWith('.crdownload') &&
-      !name.startsWith('schulsync-upload-') &&
-      !previousNames.has(name));
-    let candidate = candidates.find((name) => name === suggestedFilename);
-    if (!candidate && candidates.length === 1) candidate = candidates[0];
-    if (!candidate && candidates.length > 1) {
-      const matching = candidates.filter((name) => name.startsWith(path.parse(suggestedFilename).name));
-      if (matching.length === 1) candidate = matching[0];
-    }
-    if (candidate) {
-      const filename = path.join(DOWNLOAD_DIR, candidate);
-      const stat = await fs.stat(filename).catch(() => null);
-      if (stat?.isFile() && stat.size > 0) {
-        if (candidate === lastCandidate) stablePolls += 1;
-        else { lastCandidate = candidate; stablePolls = 0; }
-        if (stablePolls >= 2) return filename;
-      }
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  throw new Error('Der Browser-Download wurde nicht rechtzeitig fertig. Prüfe die Anmeldung und den Dateidownload in Chromium.');
-}
-
 async function downloadSharePointFile(monitor, item) {
   const connected = await getBrowser();
   const page = await connected.context.newPage();
@@ -537,7 +508,6 @@ async function downloadSharePointFile(monitor, item) {
     }
     const row = page.getByRole('row').filter({ hasText: item.name }).first();
     await row.waitFor({ state: 'visible', timeout: 20_000 });
-    const before = new Set(await fs.readdir(DOWNLOAD_DIR));
     await row.hover();
     const menuButton = row.locator('button[aria-label*="more options" i], button[aria-label*="weitere optionen" i], button[aria-label*="weitere aktionen" i]').first();
     if (await menuButton.count()) {
@@ -553,8 +523,14 @@ async function downloadSharePointFile(monitor, item) {
     ]);
     const failure = await download.failure();
     if (failure) throw new Error('SharePoint-Download fehlgeschlagen: ' + failure);
-    const filePath = await waitForDownloadedFile(before, download.suggestedFilename());
+    const extension = path.extname(download.suggestedFilename()).toLowerCase().replace(/[^.a-z0-9]/g, '') || '.bin';
+    const filePath = path.join(DOWNLOAD_DIR, 'schulsync-source-' + crypto.randomUUID() + extension);
+    await download.saveAs(filePath);
     const stat = await fs.stat(filePath);
+    if (!stat.size) {
+      await fs.rm(filePath, { force: true });
+      throw new Error('Der SharePoint-Download ist leer.');
+    }
     if (stat.size > MAX_FILE_BYTES) {
       await fs.rm(filePath, { force: true });
       throw new Error('Datei überschreitet das Limit von ' + Math.round(MAX_FILE_BYTES / 1024 / 1024) + ' MB.');
@@ -659,8 +635,11 @@ async function processQueuedFile(monitor, item) {
   let sourcePath;
   let converted;
   try {
+    logEvent('info', 'Datei wird aus SharePoint geladen: ' + safeFileName(item.name), { monitor: monitor.label });
     sourcePath = await downloadSharePointFile(monitor, item);
+    logEvent('info', 'SharePoint-Download abgeschlossen: ' + safeFileName(item.name), { monitor: monitor.label });
     converted = await convertToPdf(item.name, sourcePath);
+    logEvent('info', 'Google-Drive-Upload startet: ' + safeFileName(item.name), { monitor: monitor.label });
     const result = await uploadPdfToDrive(monitor, item.name, converted.path, item.relativePath || '');
     item.status = result.duplicate ? 'already-present' : 'uploaded';
     item.completedAt = new Date().toISOString();
