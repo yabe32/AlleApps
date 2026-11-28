@@ -213,7 +213,7 @@ async function configureDownloadBehavior(currentBrowser) {
   const session = await currentBrowser.newBrowserCDPSession();
   try {
     await session.send('Browser.setDownloadBehavior', {
-      behavior: 'allow',
+      behavior: 'allowAndName',
       downloadPath: DOWNLOAD_DIR,
       eventsEnabled: true,
     });
@@ -497,9 +497,60 @@ async function scanSharePointFolder(monitor) {
   }
 }
 
+function downloadNameKey(value) {
+  return path.basename(String(value || '')).normalize('NFC').trim().toLocaleLowerCase('en-US');
+}
+
+function waitForCdpDownload(session, expectedFilename, signal) {
+  const expected = downloadNameKey(expectedFilename);
+  return new Promise((resolve, reject) => {
+    let guid = null;
+    let timer;
+    const finish = (callback, value) => {
+      clearTimeout(timer);
+      session.off('Browser.downloadWillBegin', onBegin);
+      session.off('Browser.downloadProgress', onProgress);
+      signal?.removeEventListener('abort', onAbort);
+      callback(value);
+    };
+    const onBegin = (event) => {
+      if (!guid && downloadNameKey(event.suggestedFilename) === expected) guid = event.guid;
+    };
+    const onProgress = (event) => {
+      if (!guid || event.guid !== guid) return;
+      if (event.state === 'completed') finish(resolve, event);
+      else if (event.state === 'canceled') finish(reject, new Error('Chromium hat den SharePoint-Download abgebrochen.'));
+    };
+    const onAbort = () => finish(reject, signal.reason || new Error('Chromium-Download wurde abgebrochen.'));
+    session.on('Browser.downloadWillBegin', onBegin);
+    session.on('Browser.downloadProgress', onProgress);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => finish(reject, new Error('Chromium hat den SharePoint-Download nicht als abgeschlossen gemeldet.')), 120_000);
+  });
+}
+
+async function waitForDownloadedFile(download) {
+  if (!/^[a-zA-Z0-9-]{16,100}$/.test(download.guid || '')) throw new Error('Chromium hat eine ungültige Download-ID geliefert.');
+  const downloadRoot = path.resolve(DOWNLOAD_DIR);
+  const candidates = [download.filePath, path.join(downloadRoot, download.guid)]
+    .filter(Boolean)
+    .map((candidate) => path.resolve(candidate))
+    .filter((candidate, index, all) => candidate.startsWith(downloadRoot + path.sep) && all.indexOf(candidate) === index);
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    for (const filename of candidates) {
+      const stat = await fs.stat(filename).catch(() => null);
+      if (stat?.isFile() && stat.size > 0) return filename;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error('Chromium meldet den Download als fertig, aber die Datei fehlt im gemeinsamen Downloadvolume.');
+}
+
 async function downloadSharePointFile(monitor, item) {
   const connected = await getBrowser();
   const page = await connected.context.newPage();
+  let downloadSession;
   try {
     await page.goto(item.folderUrl || monitor.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
@@ -517,15 +568,32 @@ async function downloadSharePointFile(monitor, item) {
     }
     const downloadAction = page.getByRole('menuitem', { name: /download|herunterladen/i }).first();
     await downloadAction.waitFor({ state: 'visible', timeout: 10_000 });
-    const [download] = await Promise.all([
-      page.waitForEvent('download', { timeout: 90_000 }),
-      downloadAction.click(),
-    ]);
+    downloadSession = await connected.browser.newBrowserCDPSession();
+    await downloadSession.send('Browser.setDownloadBehavior', {
+      behavior: 'allowAndName',
+      downloadPath: DOWNLOAD_DIR,
+      eventsEnabled: true,
+    });
+    const downloadAbort = new AbortController();
+    const cdpDownloadPromise = waitForCdpDownload(downloadSession, item.name, downloadAbort.signal);
+    let download;
+    let cdpDownload;
+    try {
+      [download, cdpDownload] = await Promise.all([
+        page.waitForEvent('download', { timeout: 90_000 }),
+        cdpDownloadPromise,
+        downloadAction.click(),
+      ]);
+    } catch (error) {
+      downloadAbort.abort(error);
+      throw error;
+    }
     const failure = await download.failure();
     if (failure) throw new Error('SharePoint-Download fehlgeschlagen: ' + failure);
     const extension = path.extname(download.suggestedFilename()).toLowerCase().replace(/[^.a-z0-9]/g, '') || '.bin';
     const filePath = path.join(DOWNLOAD_DIR, 'schulsync-source-' + crypto.randomUUID() + extension);
-    await download.saveAs(filePath);
+    const downloadedPath = await waitForDownloadedFile(cdpDownload);
+    await fs.rename(downloadedPath, filePath);
     const stat = await fs.stat(filePath);
     if (!stat.size) {
       await fs.rm(filePath, { force: true });
@@ -537,6 +605,7 @@ async function downloadSharePointFile(monitor, item) {
     }
     return filePath;
   } finally {
+    await downloadSession?.detach().catch(() => {});
     await page.close().catch(() => {});
   }
 }
