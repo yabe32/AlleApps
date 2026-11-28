@@ -19,6 +19,7 @@ const BROWSER_CDP_ENDPOINT = process.env.BROWSER_CDP_ENDPOINT || 'http://browser
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_MB || 40) * 1024 * 1024;
 const COOKIE_NAME = 'schulsync_session';
 const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60;
+const CDP_CONNECT_TIMEOUT_MS = 20_000;
 const stateFile = path.join(DATA_DIR, 'browser-state.json');
 const sessionKeyFile = path.join(DATA_DIR, '.session-key');
 const loginAttempts = new Map();
@@ -228,7 +229,7 @@ async function getBrowser() {
     return { browser, context: browserContext };
   }
   const endpoint = BROWSER_CDP_ENDPOINT.replace(/\/+$/, '');
-  const versionResponse = await fetch(endpoint + '/json/version', { signal: AbortSignal.timeout(8000) });
+  const versionResponse = await fetch(endpoint + '/json/version', { signal: AbortSignal.timeout(CDP_CONNECT_TIMEOUT_MS) });
   if (!versionResponse.ok) throw new Error('Chromium-DevTools antwortet mit HTTP ' + versionResponse.status + '.');
   const version = await versionResponse.json();
   if (!version.webSocketDebuggerUrl) throw new Error('Chromium hat keine DevTools-WebSocket-Adresse geliefert.');
@@ -237,7 +238,7 @@ async function getBrowser() {
   socketUrl.protocol = relayUrl.protocol === 'https:' ? 'wss:' : 'ws:';
   socketUrl.hostname = relayUrl.hostname;
   socketUrl.port = relayUrl.port;
-  browser = await chromium.connectOverCDP(socketUrl.toString(), { timeout: 8000 });
+  browser = await chromium.connectOverCDP(socketUrl.toString(), { timeout: CDP_CONNECT_TIMEOUT_MS });
   browserContext = browser.contexts()[0];
   if (!browserContext) {
     await browser.close().catch(() => {});
