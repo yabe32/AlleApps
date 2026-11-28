@@ -38,7 +38,7 @@ services:
       PUBLIC_BASE_URL: https://webgbt.duckdns.org/schulsync
       BROWSER_REMOTE_URL: https://browseer.duckdns.org
       # Chromium DevTools accepts only IP addresses or localhost in the Host header.
-      BROWSER_CDP_ENDPOINT: http://10.254.254.2:9223
+      BROWSER_CDP_ENDPOINT: http://10.254.254.3:9223
       DOWNLOAD_DIR: /schulsync-downloads
       BASE_PATH: /schulsync
       MAX_FILE_MB: '40'
@@ -121,7 +121,7 @@ services:
     networks:
       default: {}
       schulsync_cdp:
-        ipv4_address: 10.254.254.2
+        ipv4_address: 10.254.254.3
     depends_on:
       schulsync-downloads-init:
         condition: service_completed_successfully
@@ -134,7 +134,7 @@ services:
       browser:
         condition: service_started
     network_mode: service:browser
-    command: ["TCP-LISTEN:9223,fork,reuseaddr,bind=10.254.254.2", "TCP:127.0.0.1:9222"]
+    command: ["TCP-LISTEN:9223,fork,reuseaddr,bind=10.254.254.3", "TCP:127.0.0.1:9222"]
 
 volumes:
   privatraum_data:
