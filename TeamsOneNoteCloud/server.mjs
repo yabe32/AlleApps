@@ -5,54 +5,44 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright-core';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOST = process.env.HOST || '0.0.0.0';
 const PORT = Number(process.env.PORT || 3003);
 const DATA_DIR = process.env.DATA_DIR || '/data';
+const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || '/schulsync-downloads';
 const BASE_PATH = normalizeBasePath(process.env.BASE_PATH || '/schulsync');
-const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || `http://localhost:${PORT}${BASE_PATH}`).replace(/\/$/, '');
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://webgbt.duckdns.org/schulsync').replace(/\/$/, '');
+const BROWSER_REMOTE_URL = (process.env.BROWSER_REMOTE_URL || 'https://browseer.duckdns.org').replace(/\/$/, '');
+const BROWSER_CDP_ENDPOINT = process.env.BROWSER_CDP_ENDPOINT || 'http://browser:9223';
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_MB || 40) * 1024 * 1024;
 const COOKIE_NAME = 'schulsync_session';
 const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60;
-const MICROSOFT_TENANT = process.env.MICROSOFT_TENANT || 'organizations';
-const MICROSOFT_SCOPES = [
-  'openid', 'profile', 'offline_access', 'User.Read',
-  'Team.ReadBasic.All', 'Channel.ReadBasic.All', 'Files.Read.All', 'Notes.Read',
-];
-const GOOGLE_SCOPES = [
-  'openid', 'email', 'profile', 'https://www.googleapis.com/auth/drive.file',
-];
-
-const stateFile = path.join(DATA_DIR, 'state.json');
+const stateFile = path.join(DATA_DIR, 'browser-state.json');
 const sessionKeyFile = path.join(DATA_DIR, '.session-key');
-const pendingOAuth = new Map();
 const loginAttempts = new Map();
 let syncRunning = false;
 let state;
-let encryptionKey;
 let sessionKey;
 let stateWriteQueue = Promise.resolve();
+let browser;
+let browserContext;
+let downloadBehaviorReady = false;
 
 function normalizeBasePath(value) {
-  const clean = `/${String(value || '').split('/').filter(Boolean).join('/')}`;
+  const clean = '/' + String(value || '').split('/').filter(Boolean).join('/');
   return clean === '/' ? '' : clean;
 }
 
 function emptyState() {
-  return {
-    tokens: { microsoft: null, google: null },
-    profiles: { microsoft: null, google: null },
-    googleFolderId: null,
-    monitors: [],
-    logs: [],
-  };
+  return { monitors: [], logs: [] };
 }
 
 async function loadKey(file) {
   try {
     const key = await fs.readFile(file);
-    if (key.length !== 32) throw new Error(`${path.basename(file)} has an invalid length`);
+    if (key.length !== 32) throw new Error('Der gespeicherte Sitzungs-Schlüssel hat eine ungültige Länge.');
     return key;
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
@@ -64,18 +54,16 @@ async function loadKey(file) {
 
 async function loadState() {
   await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
-  if (!/^[a-f\d]{64}$/i.test(process.env.TOKEN_ENCRYPTION_KEY || '')) {
-    throw new Error('TOKEN_ENCRYPTION_KEY muss als 64-stellige Hex-Zeichenfolge in /root/schulsync/.env gesetzt sein.');
-  }
-  encryptionKey = Buffer.from(process.env.TOKEN_ENCRYPTION_KEY, 'hex');
+  await fs.mkdir(DOWNLOAD_DIR, { recursive: true, mode: 0o770 });
   sessionKey = await loadKey(sessionKeyFile);
   try {
     const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8'));
-    state = { ...emptyState(), ...parsed };
-    state.tokens = { ...emptyState().tokens, ...(parsed.tokens || {}) };
-    state.profiles = { ...emptyState().profiles, ...(parsed.profiles || {}) };
-    state.monitors = Array.isArray(parsed.monitors) ? parsed.monitors : [];
-    state.logs = Array.isArray(parsed.logs) ? parsed.logs : [];
+    state = {
+      ...emptyState(),
+      ...parsed,
+      monitors: Array.isArray(parsed.monitors) ? parsed.monitors : [],
+      logs: Array.isArray(parsed.logs) ? parsed.logs : [],
+    };
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     state = emptyState();
@@ -84,30 +72,13 @@ async function loadState() {
 }
 
 async function saveState() {
-  const snapshot = `${JSON.stringify(state, null, 2)}\n`;
+  const snapshot = JSON.stringify(state, null, 2) + '\n';
   stateWriteQueue = stateWriteQueue.catch(() => {}).then(async () => {
-    const temporary = `${stateFile}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
+    const temporary = stateFile + '.' + process.pid + '.' + crypto.randomBytes(6).toString('hex') + '.tmp';
     await fs.writeFile(temporary, snapshot, { mode: 0o600, flag: 'wx' });
     await fs.rename(temporary, stateFile);
   });
   return stateWriteQueue;
-}
-
-function seal(value) {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey, iv);
-  const ciphertext = Buffer.concat([cipher.update(JSON.stringify(value), 'utf8'), cipher.final()]);
-  return { iv: iv.toString('base64url'), tag: cipher.getAuthTag().toString('base64url'), data: ciphertext.toString('base64url') };
-}
-
-function unseal(payload) {
-  if (!payload) return null;
-  const decipher = crypto.createDecipheriv('aes-256-gcm', encryptionKey, Buffer.from(payload.iv, 'base64url'));
-  decipher.setAuthTag(Buffer.from(payload.tag, 'base64url'));
-  return JSON.parse(Buffer.concat([
-    decipher.update(Buffer.from(payload.data, 'base64url')),
-    decipher.final(),
-  ]).toString('utf8'));
 }
 
 function sign(value) {
@@ -115,15 +86,15 @@ function sign(value) {
 }
 
 function issueSession() {
-  const payload = `${Date.now()}.${crypto.randomBytes(24).toString('base64url')}`;
-  return `${payload}.${sign(payload)}`;
+  const payload = Date.now() + '.' + crypto.randomBytes(24).toString('base64url');
+  return payload + '.' + sign(payload);
 }
 
 function validSession(token) {
   if (!token || typeof token !== 'string') return false;
   const parts = token.split('.');
   if (parts.length !== 3 || !/^\d+$/.test(parts[0])) return false;
-  const payload = `${parts[0]}.${parts[1]}`;
+  const payload = parts[0] + '.' + parts[1];
   const expected = Buffer.from(sign(payload));
   const actual = Buffer.from(parts[2]);
   if (expected.length !== actual.length || !crypto.timingSafeEqual(expected, actual)) return false;
@@ -146,11 +117,11 @@ function isAuthenticated(req) {
 }
 
 function setSessionCookie(res, token) {
-  res.setHeader('Set-Cookie', `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=${BASE_PATH || '/'}; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}`);
+  res.setHeader('Set-Cookie', COOKIE_NAME + '=' + encodeURIComponent(token) + '; Path=' + (BASE_PATH || '/') + '; HttpOnly; Secure; SameSite=Lax; Max-Age=' + SESSION_MAX_AGE_SECONDS);
 }
 
 function clearSessionCookie(res) {
-  res.setHeader('Set-Cookie', `${COOKIE_NAME}=; Path=${BASE_PATH || '/'}; HttpOnly; Secure; SameSite=Lax; Max-Age=0`);
+  res.setHeader('Set-Cookie', COOKIE_NAME + '=; Path=' + (BASE_PATH || '/') + '; HttpOnly; Secure; SameSite=Lax; Max-Age=0');
 }
 
 function sendJson(res, status, value) {
@@ -178,278 +149,309 @@ async function readBody(req, limit = 64 * 1024) {
     chunks.push(chunk);
   }
   if (!size) return {};
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
-  catch { throw Object.assign(new Error('Ungültiges JSON.'), { statusCode: 400 }); }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('Ungültiges JSON.'), { statusCode: 400 });
+  }
 }
 
 function publicError(error) {
-  const message = String(error?.message || 'Interner Fehler').replace(/[\r\n\t]/g, ' ').slice(0, 360);
-  return message;
+  return String(error?.message || 'Interner Fehler').replace(/[\r\n\t]/g, ' ').slice(0, 360);
 }
 
 function logEvent(level, message, fields = {}) {
-  const entry = { at: new Date().toISOString(), level, message: String(message).slice(0, 300), ...fields };
-  state.logs.unshift(entry);
+  state.logs.unshift({ at: new Date().toISOString(), level, message: String(message).slice(0, 300), ...fields });
   state.logs = state.logs.slice(0, 150);
   void saveState().catch((error) => console.error('state save failed:', error.message));
-  console.log(`[${level}] ${entry.message}`);
+  console.log('[' + level + '] ' + message);
 }
 
 function clientOriginAllowed(req) {
   const origin = req.headers.origin;
   if (!origin) return true;
-  try { return new URL(origin).origin === new URL(PUBLIC_BASE_URL).origin; }
-  catch { return false; }
+  try {
+    return new URL(origin).origin === new URL(PUBLIC_BASE_URL).origin;
+  } catch {
+    return false;
+  }
 }
 
 function scryptPassword(value) {
   return crypto.scryptSync(value, sessionKey, 64);
 }
 
-function requireProvider(provider) {
-  const configured = provider === 'microsoft'
-    ? process.env.MICROSOFT_CLIENT_ID && process.env.MICROSOFT_CLIENT_SECRET
-    : process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET;
-  if (!configured) throw Object.assign(new Error(`${provider === 'microsoft' ? 'Microsoft' : 'Google'} OAuth ist noch nicht konfiguriert.`), { statusCode: 503 });
-}
-
-function redirectUri(provider) {
-  return `${PUBLIC_BASE_URL}/oauth/${provider}/callback`;
-}
-
-function oauthConfig(provider) {
-  if (provider === 'microsoft') {
-    return {
-      clientId: process.env.MICROSOFT_CLIENT_ID,
-      clientSecret: process.env.MICROSOFT_CLIENT_SECRET,
-      authorizationEndpoint: `https://login.microsoftonline.com/${encodeURIComponent(MICROSOFT_TENANT)}/oauth2/v2.0/authorize`,
-      tokenEndpoint: `https://login.microsoftonline.com/${encodeURIComponent(MICROSOFT_TENANT)}/oauth2/v2.0/token`,
-      scope: MICROSOFT_SCOPES.join(' '),
-    };
-  }
-  return {
-    clientId: process.env.GOOGLE_CLIENT_ID,
-    clientSecret: process.env.GOOGLE_CLIENT_SECRET,
-    authorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
-    tokenEndpoint: 'https://oauth2.googleapis.com/token',
-    scope: GOOGLE_SCOPES.join(' '),
-  };
-}
-
-async function startOAuth(provider, req, res) {
-  requireProvider(provider);
-  const session = cookies(req)[COOKIE_NAME];
-  if (!validSession(session)) return sendJson(res, 401, { error: 'Bitte zuerst anmelden.' });
-  const config = oauthConfig(provider);
-  const stateValue = crypto.randomBytes(32).toString('base64url');
-  const verifier = crypto.randomBytes(48).toString('base64url');
-  const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
-  pendingOAuth.set(stateValue, { provider, verifier, session, expiresAt: Date.now() + 10 * 60_000 });
-  const url = new URL(config.authorizationEndpoint);
-  url.search = new URLSearchParams({
-    client_id: config.clientId,
-    response_type: 'code',
-    redirect_uri: redirectUri(provider),
-    response_mode: 'query',
-    scope: config.scope,
-    state: stateValue,
-    code_challenge: challenge,
-    code_challenge_method: 'S256',
-    ...(provider === 'google' ? { access_type: 'offline', prompt: 'consent' } : { prompt: 'select_account' }),
-  }).toString();
-  res.writeHead(302, { Location: url.toString(), 'Cache-Control': 'no-store' });
-  res.end();
-}
-
-async function exchangeOAuthCode(provider, code, verifier) {
-  const config = oauthConfig(provider);
-  const tokenRequest = new URLSearchParams({
-    client_id: config.clientId,
-    client_secret: config.clientSecret,
-    grant_type: 'authorization_code',
-    code,
-    redirect_uri: redirectUri(provider),
-    code_verifier: verifier,
-  });
-  if (provider === 'microsoft') tokenRequest.set('scope', config.scope);
-  const response = await fetch(config.tokenEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: tokenRequest,
-    signal: AbortSignal.timeout(20_000),
-  });
-  const result = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(result.error_description || result.error || `OAuth-Tokenabruf fehlgeschlagen (${response.status}).`);
-  return result;
-}
-
-async function oauthCallback(provider, req, res, url) {
-  const stateValue = url.searchParams.get('state');
-  const pending = pendingOAuth.get(stateValue);
-  pendingOAuth.delete(stateValue);
-  if (!pending || pending.provider !== provider || pending.expiresAt < Date.now()) {
-    return sendText(res, 400, 'OAuth-Anmeldung abgelaufen oder ungültig. Bitte zurückgehen und erneut verbinden.');
-  }
-  if (!validSession(cookies(req)[COOKIE_NAME]) || cookies(req)[COOKIE_NAME] !== pending.session) {
-    return sendText(res, 400, 'Die Anmeldung ist abgelaufen. Bitte erneut in der App anmelden.');
-  }
-  if (url.searchParams.has('error')) {
-    logEvent('warn', `${provider} OAuth wurde abgebrochen oder abgelehnt: ${url.searchParams.get('error')}`);
-    res.writeHead(302, { Location: `${BASE_PATH}/?oauth=denied` });
-    return res.end();
-  }
+function requireHttpsUrl(value, allowedHost) {
+  if (typeof value !== 'string' || value.length > 2048) throw Object.assign(new Error('Bitte eine gültige Web-Adresse eintragen.'), { statusCode: 400 });
+  let url;
   try {
-    const tokens = await exchangeOAuthCode(provider, url.searchParams.get('code'), pending.verifier);
-    state.tokens[provider] = seal({ ...tokens, expires_at: Date.now() + Number(tokens.expires_in || 3600) * 1000 });
-    if (provider === 'microsoft') {
-      state.profiles.microsoft = await graphRequest('/me?$select=id,displayName,mail,userPrincipalName', tokens.access_token);
-    } else {
-      const profileResponse = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
-        headers: { Authorization: `Bearer ${tokens.access_token}` }, signal: AbortSignal.timeout(15_000),
-      });
-      if (!profileResponse.ok) throw new Error(`Google-Profil konnte nicht gelesen werden (${profileResponse.status}).`);
-      state.profiles.google = await profileResponse.json();
-      await ensureGoogleFolder();
-    }
-    await saveState();
-    logEvent('info', `${provider === 'microsoft' ? 'Microsoft' : 'Google'}-Konto verbunden.`);
-    res.writeHead(302, { Location: `${BASE_PATH}/?connected=${provider}` });
-    res.end();
-  } catch (error) {
-    logEvent('error', `${provider} OAuth fehlgeschlagen: ${publicError(error)}`);
-    res.writeHead(302, { Location: `${BASE_PATH}/?oauth=error` });
-    res.end();
+    url = new URL(value);
+  } catch {
+    throw Object.assign(new Error('Die Web-Adresse ist ungültig.'), { statusCode: 400 });
   }
+  if (url.protocol !== 'https:' || url.username || url.password || !allowedHost(url.hostname.toLowerCase())) {
+    throw Object.assign(new Error('Diese Adresse ist nicht erlaubt. Verwende HTTPS und eine offizielle Teams-/SharePoint- bzw. Google-Drive-Adresse.'), { statusCode: 400 });
+  }
+  return url.toString();
 }
 
-async function tokenFor(provider) {
-  requireProvider(provider);
-  const tokens = unseal(state.tokens[provider]);
-  if (!tokens) throw Object.assign(new Error(`${provider === 'microsoft' ? 'Microsoft' : 'Google'} ist nicht verbunden.`), { statusCode: 401 });
-  if (Number(tokens.expires_at) > Date.now() + 60_000) return tokens.access_token;
-  if (!tokens.refresh_token) throw new Error(`Die ${provider} Anmeldung ist abgelaufen. Bitte erneut verbinden.`);
-  const config = oauthConfig(provider);
-  const refreshBody = new URLSearchParams({
-    client_id: config.clientId,
-    client_secret: config.clientSecret,
-    grant_type: 'refresh_token',
-    refresh_token: tokens.refresh_token,
+function validateSharePointUrl(value) {
+  return requireHttpsUrl(value, (host) => host.endsWith('.sharepoint.com'));
+}
+
+function validateDriveUrl(value) {
+  const url = requireHttpsUrl(value, (host) => host === 'drive.google.com');
+  if (!/\/drive\/(?:u\/\d+\/)?folders\/[^/]+/.test(new URL(url).pathname)) {
+    throw Object.assign(new Error('Bitte die URL eines konkreten Google-Drive-Ordners verwenden.'), { statusCode: 400 });
+  }
+  return url;
+}
+
+async function configureDownloadBehavior(currentBrowser) {
+  if (downloadBehaviorReady) return;
+  const session = await currentBrowser.newBrowserCDPSession();
+  try {
+    await session.send('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: DOWNLOAD_DIR,
+      eventsEnabled: true,
+    });
+  } finally {
+    await session.detach().catch(() => {});
+  }
+  downloadBehaviorReady = true;
+}
+
+async function getBrowser() {
+  if (browser?.isConnected() && browserContext) {
+    await configureDownloadBehavior(browser);
+    return { browser, context: browserContext };
+  }
+  const endpoint = BROWSER_CDP_ENDPOINT.replace(/\/+$/, '');
+  const versionResponse = await fetch(endpoint + '/json/version', { signal: AbortSignal.timeout(8000) });
+  if (!versionResponse.ok) throw new Error('Chromium-DevTools antwortet mit HTTP ' + versionResponse.status + '.');
+  const version = await versionResponse.json();
+  if (!version.webSocketDebuggerUrl) throw new Error('Chromium hat keine DevTools-WebSocket-Adresse geliefert.');
+  const socketUrl = new URL(version.webSocketDebuggerUrl);
+  const relayUrl = new URL(endpoint);
+  socketUrl.protocol = relayUrl.protocol === 'https:' ? 'wss:' : 'ws:';
+  socketUrl.hostname = relayUrl.hostname;
+  socketUrl.port = relayUrl.port;
+  browser = await chromium.connectOverCDP(socketUrl.toString(), { timeout: 8000 });
+  browserContext = browser.contexts()[0];
+  if (!browserContext) {
+    await browser.close().catch(() => {});
+    browser = null;
+    browserContext = null;
+    throw new Error('Chromium ist erreichbar, aber es wurde kein Browser-Profil gefunden.');
+  }
+  browser.on('disconnected', () => {
+    browser = null;
+    browserContext = null;
+    downloadBehaviorReady = false;
   });
-  if (provider === 'microsoft') refreshBody.set('scope', config.scope);
-  const response = await fetch(config.tokenEndpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: refreshBody,
-    signal: AbortSignal.timeout(20_000),
-  });
-  const refreshed = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(refreshed.error_description || refreshed.error || `${provider} Token konnte nicht erneuert werden (${response.status}).`);
-  const replacement = {
-    ...tokens,
-    ...refreshed,
-    refresh_token: refreshed.refresh_token || tokens.refresh_token,
-    expires_at: Date.now() + Number(refreshed.expires_in || 3600) * 1000,
+  await configureDownloadBehavior(browser);
+
+  return { browser, context: browserContext };
+}
+
+async function openBrowserPage(target) {
+  const destinations = {
+    teams: 'https://teams.microsoft.com/v2/',
+    drive: 'https://drive.google.com/drive/my-drive',
   };
-  state.tokens[provider] = seal(replacement);
-  await saveState();
-  return replacement.access_token;
+  if (!Object.hasOwn(destinations, target)) throw Object.assign(new Error('Unbekanntes Browser-Ziel.'), { statusCode: 400 });
+  const connected = await getBrowser();
+  const page = await connected.context.newPage();
+  await page.goto(destinations[target], { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+  return { opened: true, target };
 }
 
-async function graphRequest(urlOrPath, accessToken) {
-  const url = urlOrPath.startsWith('https://') ? urlOrPath : `https://graph.microsoft.com/v1.0${urlOrPath}`;
-  if (!url.startsWith('https://graph.microsoft.com/')) throw new Error('Unerwartetes Microsoft-Graph-Ziel.');
-  const response = await fetch(url, {
-    headers: { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' },
-    signal: AbortSignal.timeout(30_000),
-  });
-  const body = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(body.error?.message || `Microsoft Graph antwortete mit ${response.status}.`);
-  return body;
+function isMicrosoftLogin(pageUrl) {
+  const url = new URL(pageUrl);
+  return url.hostname === 'login.microsoftonline.com' || /\/_layouts\/15\/authenticate\.aspx/i.test(url.pathname);
 }
 
-async function graph(providerPath) {
-  return graphRequest(providerPath, await tokenFor('microsoft'));
+function isGoogleLogin(pageUrl) {
+  return new URL(pageUrl).hostname === 'accounts.google.com';
 }
 
-async function graphCollection(firstUrl) {
-  const values = [];
-  let next = firstUrl;
-  for (let page = 0; next && page < 25; page += 1) {
-    const result = await graph(next);
-    values.push(...(result.value || []));
-    next = result['@odata.nextLink'];
-  }
-  return values;
-}
-
-async function googleRequest(url, options = {}) {
-  const accessToken = await tokenFor('google');
-  const response = await fetch(url, {
-    ...options,
-    headers: { ...(options.headers || {}), Authorization: `Bearer ${accessToken}` },
-    signal: options.signal || AbortSignal.timeout(60_000),
-  });
-  return response;
-}
-
-async function ensureGoogleFolder() {
-  if (state.googleFolderId) return state.googleFolderId;
-  const query = new URLSearchParams({
-    q: "mimeType='application/vnd.google-apps.folder' and name='Teams PDFs' and trashed=false",
-    fields: 'files(id,name)',
-    pageSize: '10',
-  });
-  const lookup = await googleRequest(`https://www.googleapis.com/drive/v3/files?${query}`);
-  const found = await lookup.json().catch(() => ({}));
-  if (!lookup.ok) throw new Error(found.error?.message || `Google Drive Ordnerabfrage fehlgeschlagen (${lookup.status}).`);
-  if (found.files?.[0]?.id) {
-    state.googleFolderId = found.files[0].id;
-    await saveState();
-    return state.googleFolderId;
-  }
-  const created = await googleRequest('https://www.googleapis.com/drive/v3/files?fields=id,name', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'Teams PDFs', mimeType: 'application/vnd.google-apps.folder' }),
-  });
-  const folder = await created.json().catch(() => ({}));
-  if (!created.ok) throw new Error(folder.error?.message || `Google Drive Ordner konnte nicht erstellt werden (${created.status}).`);
-  state.googleFolderId = folder.id;
-  await saveState();
-  return folder.id;
-}
-
-async function channelCollection(teamId) {
-  return graphCollection(`/teams/${encodeURIComponent(teamId)}/channels?$select=id,displayName,membershipType`);
-}
-
-function safeFileName(value) {
-  const clean = String(value || 'datei').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').replace(/\s+/g, ' ').trim();
-  return (clean || 'datei').slice(0, 160);
-}
-
-function safeGoogleFileName(monitor, sourceName) {
-  const base = path.basename(String(sourceName || 'datei').replace(/\\/g, '/'));
-  const stem = base.replace(/\.[^.]+$/, '') || 'datei';
-  return `${safeFileName(monitor.teamName)} - ${safeFileName(monitor.channelName)} - ${safeFileName(stem)}.pdf`.slice(0, 230);
-}
-
-const officeExtensions = new Set([
-  '.doc', '.docx', '.docm', '.odt', '.rtf', '.txt', '.html', '.htm',
+const supportedExtensions = new Set([
+  '.pdf', '.doc', '.docx', '.docm', '.odt', '.rtf', '.txt', '.html', '.htm',
   '.xls', '.xlsx', '.xlsm', '.ods', '.ppt', '.pptx', '.pptm', '.odp',
 ]);
 
-async function convertToPdf(filename, bytes) {
-  const temporaryDir = await fs.mkdtemp(path.join(os.tmpdir(), 'schulsync-'));
-  const extension = path.extname(filename).toLowerCase();
-  const input = path.join(temporaryDir, `source${extension || '.bin'}`);
-  await fs.writeFile(input, bytes, { mode: 0o600 });
+function safeFileName(value) {
+  const clean = String(value || 'Datei')
+    .replace(/[\\/:*?"<>|\x00-\x1f]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (clean || 'Datei').slice(0, 160);
+}
+
+function pdfFileName(monitor, sourceName) {
+  const stem = path.basename(sourceName).replace(/\.[^.]+$/, '') || 'Datei';
+  return (safeFileName(monitor.label) + ' - ' + safeFileName(stem) + '.pdf').slice(0, 220);
+}
+
+function fingerprint(file) {
+  return crypto.createHash('sha256')
+    .update([file.name, file.modified || '', file.size || '', file.href || ''].join('\0'))
+    .digest('hex');
+}
+
+async function scanSharePointFolder(monitor) {
+  const connected = await getBrowser();
+  const page = await connected.context.newPage();
+  let keepOpen = false;
   try {
-    if (bytes.subarray(0, 5).toString('ascii') === '%PDF-') return { bytes, cleanup: () => fs.rm(temporaryDir, { recursive: true, force: true }) };
-    if (!officeExtensions.has(extension)) throw new Error(`Dateityp ${extension || '(ohne Endung)'} wird nicht in PDF umgewandelt.`);
+    await page.goto(monitor.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
+    await page.locator('[role="row"]').first().waitFor({ timeout: 12_000 }).catch(() => {});
+    await page.waitForTimeout(1200);
+
+    if (isMicrosoftLogin(page.url())) {
+      keepOpen = true;
+      throw new Error('Die Microsoft-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
+    }
+
+    const result = await page.evaluate(() => {
+      const filePattern = /\.[a-z0-9]{1,8}$/i;
+      const rows = Array.from(document.querySelectorAll('[role="row"], [data-automationid*="DetailsRow"]'));
+      const found = [];
+      for (const row of rows) {
+        const lines = String(row.innerText || '').split('\n').map((value) => value.trim()).filter(Boolean);
+        const name = lines.find((value) => filePattern.test(value));
+        if (!name) continue;
+        const anchor = Array.from(row.querySelectorAll('a[href]')).find((item) => item.innerText.trim() === name) ||
+          Array.from(row.querySelectorAll('a[href]')).find((item) => filePattern.test(item.innerText.trim()));
+        const href = anchor ? anchor.href : '';
+        const modified = lines.find((value) => /\b\d{1,2}[:.]\d{2}\b/.test(value) || /\b\d{1,2}\.\s*[A-Za-zÄÖÜäöü]+\s*\d{4}\b/.test(value)) || '';
+        const size = lines.find((value) => /^\d+(?:[,.]\d+)?\s*(?:KB|MB|GB|B)$/i.test(value)) || '';
+        found.push({ name, href, modified, size });
+      }
+      if (!found.length) {
+        for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
+          const name = String(anchor.innerText || anchor.getAttribute('aria-label') || '').trim();
+          if (filePattern.test(name)) found.push({ name, href: anchor.href, modified: '', size: '' });
+        }
+      }
+      const seen = new Set();
+      return {
+        files: found.filter((file) => {
+          const key = [file.name, file.href, file.modified, file.size].join('\0');
+          if (seen.has(key)) return false;
+          seen.add(key);
+          return true;
+        }),
+        title: document.title || '',
+        text: (document.body?.innerText || '').slice(0, 5000),
+        hasFolderList: Boolean(document.querySelector('[role="grid"], [role="treegrid"], [data-automationid*="DetailsList"], [data-automationid*="DetailsRow"]')),
+      };
+    });
+
+    if (result.files.length === 0 && !result.hasFolderList && !/folder is empty|ordner ist leer|no items|keine dateien|keine elemente/i.test(result.text)) {
+      throw new Error('Die SharePoint-Dateiliste konnte nicht erkannt werden. Öffne den Teams-Dateiordner in SharePoint und kopiere die URL dieses Ordners.');
+    }
+
+    return result.files.map((file) => ({
+      name: file.name,
+      modified: file.modified,
+      size: file.size,
+      href: file.href,
+      key: fingerprint(file),
+    }));
+  } catch (error) {
+    if (isMicrosoftLogin(page.url())) keepOpen = true;
+    throw error;
+  } finally {
+    if (!keepOpen) await page.close().catch(() => {});
+  }
+}
+
+async function waitForDownloadedFile(previousNames, suggestedFilename) {
+  const deadline = Date.now() + 120_000;
+  let lastCandidate = null;
+  let stablePolls = 0;
+  while (Date.now() < deadline) {
+    const names = await fs.readdir(DOWNLOAD_DIR);
+    const candidates = names.filter((name) =>
+      !name.endsWith('.crdownload') &&
+      !name.startsWith('schulsync-upload-') &&
+      !previousNames.has(name));
+    let candidate = candidates.find((name) => name === suggestedFilename);
+    if (!candidate && candidates.length === 1) candidate = candidates[0];
+    if (!candidate && candidates.length > 1) {
+      const matching = candidates.filter((name) => name.startsWith(path.parse(suggestedFilename).name));
+      if (matching.length === 1) candidate = matching[0];
+    }
+    if (candidate) {
+      const filename = path.join(DOWNLOAD_DIR, candidate);
+      const stat = await fs.stat(filename).catch(() => null);
+      if (stat?.isFile() && stat.size > 0) {
+        if (candidate === lastCandidate) stablePolls += 1;
+        else { lastCandidate = candidate; stablePolls = 0; }
+        if (stablePolls >= 2) return filename;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error('Der Browser-Download wurde nicht rechtzeitig fertig. Prüfe die Anmeldung und den Dateidownload in Chromium.');
+}
+
+async function downloadSharePointFile(monitor, item) {
+  const connected = await getBrowser();
+  const page = await connected.context.newPage();
+  try {
+    await page.goto(monitor.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
+    if (isMicrosoftLogin(page.url())) {
+      throw new Error('Die Microsoft-Anmeldung ist abgelaufen. Melde dich im Chromium-Browser erneut an.');
+    }
+    const row = page.getByRole('row').filter({ hasText: item.name }).first();
+    await row.waitFor({ state: 'visible', timeout: 20_000 });
+    const before = new Set(await fs.readdir(DOWNLOAD_DIR));
+    await row.hover();
+    const menuButton = row.locator('button[aria-label*="more options" i], button[aria-label*="weitere optionen" i], button[aria-label*="weitere aktionen" i]').first();
+    if (await menuButton.count()) {
+      await menuButton.click();
+    } else {
+      await row.press('Shift+F10').catch(() => {});
+    }
+    const downloadAction = page.getByRole('menuitem', { name: /download|herunterladen/i }).first();
+    await downloadAction.waitFor({ state: 'visible', timeout: 10_000 });
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 90_000 }),
+      downloadAction.click(),
+    ]);
+    const failure = await download.failure();
+    if (failure) throw new Error('SharePoint-Download fehlgeschlagen: ' + failure);
+    const filePath = await waitForDownloadedFile(before, download.suggestedFilename());
+    const stat = await fs.stat(filePath);
+    if (stat.size > MAX_FILE_BYTES) {
+      await fs.rm(filePath, { force: true });
+      throw new Error('Datei überschreitet das Limit von ' + Math.round(MAX_FILE_BYTES / 1024 / 1024) + ' MB.');
+    }
+    return filePath;
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+async function convertToPdf(filename, sourcePath) {
+  const extension = path.extname(filename).toLowerCase();
+  if (extension === '.pdf') return { path: sourcePath, cleanup: async () => {} };
+  if (!supportedExtensions.has(extension)) {
+    throw Object.assign(new Error('Dateityp ' + (extension || '(ohne Endung)') + ' wird nicht nach PDF umgewandelt.'), { permanent: true });
+  }
+
+  const temporaryDir = await fs.mkdtemp(path.join(os.tmpdir(), 'schulsync-'));
+  const input = path.join(temporaryDir, 'source' + extension);
+  await fs.copyFile(sourcePath, input);
+  try {
     await new Promise((resolve, reject) => {
-      const profile = `file://${path.join(temporaryDir, 'lo-profile')}`;
-      const child = spawn('libreoffice', ['--headless', `-env:UserInstallation=${profile}`, '--convert-to', 'pdf', '--outdir', temporaryDir, input], { stdio: ['ignore', 'ignore', 'pipe'] });
+      const profile = 'file://' + path.join(temporaryDir, 'lo-profile');
+      const child = spawn('libreoffice', ['--headless', '-env:UserInstallation=' + profile, '--convert-to', 'pdf', '--outdir', temporaryDir, input], { stdio: ['ignore', 'ignore', 'pipe'] });
       let stderr = '';
       let settled = false;
       const timer = setTimeout(() => {
@@ -458,7 +460,7 @@ async function convertToPdf(filename, bytes) {
         child.kill('SIGKILL');
         reject(new Error('PDF-Umwandlung dauerte zu lange (Zeitlimit 90 Sekunden).'));
       }, 90_000);
-      child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-1200); });
+      child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-1200); });
       child.once('error', (error) => {
         if (settled) return;
         settled = true;
@@ -470,174 +472,175 @@ async function convertToPdf(filename, bytes) {
         settled = true;
         clearTimeout(timer);
         if (code === 0) resolve();
-        else reject(new Error(`LibreOffice-Umwandlung fehlgeschlagen${stderr ? `: ${stderr.trim()}` : '.'}`));
+        else reject(new Error('LibreOffice-Umwandlung fehlgeschlagen' + (stderr ? ': ' + stderr.trim() : '.')));
       });
     });
-    const output = path.join(temporaryDir, `${path.basename(input, extension)}.pdf`);
-    const pdf = await fs.readFile(output);
-    return { bytes: pdf, cleanup: () => fs.rm(temporaryDir, { recursive: true, force: true }) };
+    const convertedPath = path.join(temporaryDir, 'source.pdf');
+    const stat = await fs.stat(convertedPath);
+    if (stat.size > MAX_FILE_BYTES) throw new Error('Das erzeugte PDF überschreitet das Limit von ' + Math.round(MAX_FILE_BYTES / 1024 / 1024) + ' MB.');
+    const uploadPath = path.join(DOWNLOAD_DIR, 'schulsync-upload-' + crypto.randomUUID() + '.pdf');
+    await fs.copyFile(convertedPath, uploadPath);
+    return {
+      path: uploadPath,
+      cleanup: async () => {
+        await fs.rm(temporaryDir, { recursive: true, force: true }).catch(() => {});
+        await fs.rm(uploadPath, { force: true }).catch(() => {});
+      },
+    };
   } catch (error) {
     await fs.rm(temporaryDir, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
 }
 
-async function downloadTeamFile(monitor, item) {
-  const token = await tokenFor('microsoft');
-  const url = `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(monitor.driveId)}/items/${encodeURIComponent(item.id)}/content`;
-  const response = await fetch(url, { headers: { Authorization: `Bearer ${token}` }, redirect: 'follow', signal: AbortSignal.timeout(90_000) });
-  if (!response.ok) throw new Error(`Teams-Datei konnte nicht geladen werden (${response.status}).`);
-  const declaredLength = Number(response.headers.get('content-length') || 0);
-  if (declaredLength > MAX_FILE_BYTES) throw new Error(`Datei ist größer als das Limit von ${Math.round(MAX_FILE_BYTES / 1024 / 1024)} MB.`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  if (bytes.length > MAX_FILE_BYTES) throw new Error(`Datei ist größer als das Limit von ${Math.round(MAX_FILE_BYTES / 1024 / 1024)} MB.`);
-  return bytes;
-}
+async function uploadPdfToDrive(monitor, filename, pdfPath) {
+  const connected = await getBrowser();
+  const page = await connected.context.newPage();
+  try {
+    await page.goto(monitor.driveUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+    if (isGoogleLogin(page.url())) {
+      throw new Error('Die Google-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
+    }
+    const newName = pdfFileName(monitor, filename);
+    if (await page.getByText(newName, { exact: true }).count()) {
+      return { duplicate: true, name: newName };
+    }
+    const newButton = page.getByRole('button', { name: /^(?:\+ ?)?(?:new|neu|create new|neu erstellen)$/i }).first();
+    await newButton.waitFor({ state: 'visible', timeout: 20_000 });
+    await newButton.click();
+    const uploadAction = page.getByRole('menuitem', { name: /file upload|datei hochladen/i }).first();
+    await uploadAction.waitFor({ state: 'visible', timeout: 10_000 });
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser', { timeout: 15_000 }),
+      uploadAction.click(),
+    ]);
+    await chooser.setFiles(pdfPath);
 
-async function uploadPdfToGoogle(monitor, item, pdfBytes) {
-  const folderId = await ensureGoogleFolder();
-  const name = safeGoogleFileName(monitor, item.name);
-  const existing = monitor.imported?.[item.id]?.googleFileId;
-  const method = existing ? 'PATCH' : 'POST';
-  const target = existing
-    ? `https://www.googleapis.com/upload/drive/v3/files/${encodeURIComponent(existing)}?uploadType=resumable&fields=id,name,webViewLink`
-    : 'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&fields=id,name,webViewLink';
-  const metadata = existing
-    ? { name }
-    : { name, mimeType: 'application/pdf', parents: [folderId] };
-  const initiation = await googleRequest(target, {
-    method,
-    headers: {
-      'Content-Type': 'application/json; charset=UTF-8',
-      'X-Upload-Content-Type': 'application/pdf',
-      'X-Upload-Content-Length': String(pdfBytes.length),
-    },
-    body: JSON.stringify(metadata),
-  });
-  if (!initiation.ok) {
-    const body = await initiation.json().catch(() => ({}));
-    throw new Error(body.error?.message || `Google Drive Upload konnte nicht gestartet werden (${initiation.status}).`);
+    const success = page.getByText(/upload complete|uploaded|hochgeladen|upload abgeschlossen/i).first();
+    await success.waitFor({ state: 'visible', timeout: 120_000 }).catch(() => {});
+    if (!(await success.count())) {
+      await page.getByText(newName, { exact: true }).waitFor({ state: 'visible', timeout: 30_000 });
+    }
+    return { duplicate: false, name: newName };
+  } finally {
+    await page.close().catch(() => {});
   }
-  const uploadUrl = initiation.headers.get('location');
-  if (!uploadUrl || !uploadUrl.startsWith('https://www.googleapis.com/upload/drive/v3/files')) throw new Error('Google Drive lieferte keine gültige Upload-Adresse.');
-  const upload = await googleRequest(uploadUrl, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/pdf', 'Content-Length': String(pdfBytes.length) },
-    body: pdfBytes,
-    duplex: 'half',
-  });
-  const result = await upload.json().catch(() => ({}));
-  if (!upload.ok) throw new Error(result.error?.message || `Google Drive Upload fehlgeschlagen (${upload.status}).`);
-  monitor.imported ||= {};
-  monitor.imported[item.id] = { googleFileId: result.id, name: result.name, webViewLink: result.webViewLink, eTag: item.eTag || null };
-  await saveState();
-  return result;
 }
 
 async function processQueuedFile(monitor, item) {
-  const bytes = await downloadTeamFile(monitor, item);
-  const converted = await convertToPdf(item.name, bytes);
+  let sourcePath;
+  let converted;
   try {
-    const result = await uploadPdfToGoogle(monitor, item, converted.bytes);
-    logEvent('info', `PDF nach Google Drive kopiert: ${safeFileName(result.name || item.name)}`, {
-      team: safeFileName(monitor.teamName), channel: safeFileName(monitor.channelName),
-      googleUrl: result.webViewLink || null,
-    });
+    sourcePath = await downloadSharePointFile(monitor, item);
+    converted = await convertToPdf(item.name, sourcePath);
+    const result = await uploadPdfToDrive(monitor, item.name, converted.path);
+    item.status = result.duplicate ? 'already-present' : 'uploaded';
+    item.completedAt = new Date().toISOString();
+    logEvent('info', result.duplicate
+      ? 'Datei war bereits in Google Drive: ' + safeFileName(result.name)
+      : 'PDF in Google Drive abgelegt: ' + safeFileName(result.name), { monitor: monitor.label });
   } finally {
-    await converted.cleanup().catch(() => {});
+    if (converted?.path !== sourcePath) await converted?.cleanup().catch(() => {});
+    if (sourcePath) await fs.rm(sourcePath, { force: true }).catch(() => {});
   }
 }
 
-function enqueueDeltaItem(monitor, item) {
-  if (!item?.id || !item.file || item.deleted || !item.name) return;
+function enqueueNewFiles(monitor, files) {
+  monitor.seen ||= {};
   monitor.pending ||= [];
-  const existing = monitor.pending.findIndex((queued) => queued.id === item.id);
-  const queued = { id: item.id, name: item.name, eTag: item.eTag || null, attempts: existing >= 0 ? monitor.pending[existing].attempts || 0 : 0 };
-  if (existing >= 0) monitor.pending[existing] = queued;
-  else monitor.pending.push(queued);
+  for (const file of files) {
+    if (monitor.seen[file.key]) continue;
+    monitor.seen[file.key] = { name: file.name, status: 'queued', discoveredAt: new Date().toISOString() };
+    monitor.pending.push({
+      key: file.key,
+      name: file.name,
+      modified: file.modified,
+      size: file.size,
+      attempts: 0,
+      retryAt: null,
+    });
+  }
 }
 
-async function readMonitorDelta(monitor) {
-  if (!monitor.deltaUrl) return;
-  for (let pageCount = 0; monitor.deltaUrl && pageCount < 40; pageCount += 1) {
-    const page = await graph(monitor.deltaUrl);
-    for (const item of page.value || []) enqueueDeltaItem(monitor, item);
-    monitor.deltaUrl = page['@odata.nextLink'] || page['@odata.deltaLink'] || monitor.deltaUrl;
-    if (page['@odata.deltaLink']) {
-      monitor.deltaUrl = page['@odata.deltaLink'];
-      monitor.lastSyncAt = new Date().toISOString();
-      await saveState();
-      break;
+async function syncMonitor(monitor) {
+  try {
+    const previousError = monitor.lastError;
+    const files = await scanSharePointFolder(monitor);
+    monitor.lastSyncAt = new Date().toISOString();
+    monitor.seen ||= {};
+    monitor.pending ||= [];
+    const newFiles = files.filter((file) => !monitor.seen[file.key]);
+    enqueueNewFiles(monitor, newFiles);
+    if (previousError) logEvent('info', 'Ordnerprüfung wieder aktiv: ' + safeFileName(monitor.label), { monitor: monitor.label });
+    monitor.lastError = null;
+
+    for (let index = 0; index < monitor.pending.length;) {
+      const item = monitor.pending[index];
+      if (item.retryAt && Date.parse(item.retryAt) > Date.now()) {
+        index += 1;
+        continue;
+      }
+      try {
+        await processQueuedFile(monitor, item);
+        monitor.seen[item.key] = { name: item.name, status: item.status, completedAt: item.completedAt };
+        monitor.pending.splice(index, 1);
+        await saveState();
+      } catch (error) {
+        item.attempts = (item.attempts || 0) + 1;
+        item.lastError = publicError(error);
+        if (error.permanent) {
+          monitor.seen[item.key] = { name: item.name, status: 'unsupported', completedAt: new Date().toISOString() };
+          monitor.pending.splice(index, 1);
+          logEvent('warn', 'Dateityp übersprungen: ' + safeFileName(item.name) + ' — ' + item.lastError, { monitor: monitor.label });
+          continue;
+        }
+        const delay = Math.min(15 * 60_000, 30_000 * (2 ** Math.min(item.attempts - 1, 5)));
+        item.retryAt = new Date(Date.now() + delay).toISOString();
+        if (item.attempts === 1 || item.attempts % 10 === 0) {
+          logEvent('warn', 'Erneuter Versuch für ' + safeFileName(item.name) + ': ' + item.lastError, { monitor: monitor.label });
+        }
+        index += 1;
+      }
     }
-    if (!page['@odata.nextLink']) break;
-    await saveState();
+
+    monitor.lastError = null;
+  } catch (error) {
+    const message = publicError(error);
+    if (monitor.lastError !== message) {
+      logEvent('error', 'Ordnerprüfung fehlgeschlagen für ' + safeFileName(monitor.label) + ': ' + message, { monitor: monitor.label });
+    }
+    monitor.lastError = message;
   }
   await saveState();
 }
 
-async function processMonitorQueue(monitor) {
-  for (let index = 0; index < (monitor.pending || []).length;) {
-    const item = monitor.pending[index];
-    if (monitor.imported?.[item.id]?.eTag && monitor.imported[item.id].eTag === item.eTag) {
-      monitor.pending.splice(index, 1);
-      await saveState();
-      continue;
-    }
-    try {
-      await processQueuedFile(monitor, item);
-      monitor.pending.splice(index, 1);
-      await saveState();
-    } catch (error) {
-      item.attempts = (item.attempts || 0) + 1;
-      if (item.attempts >= 8 || /wird nicht in PDF umgewandelt|größer als das Limit/i.test(error.message)) {
-        logEvent('error', `Datei nicht synchronisiert: ${safeFileName(item.name)} — ${publicError(error)}`, {
-          team: safeFileName(monitor.teamName), channel: safeFileName(monitor.channelName),
-        });
-        monitor.pending.splice(index, 1);
-        await saveState();
-      } else {
-        item.lastError = publicError(error);
-        logEvent('warn', `Synchronisierung wird erneut versucht: ${safeFileName(item.name)} — ${publicError(error)}`);
-        await saveState();
-        index += 1;
-      }
-    }
-  }
-}
-
 async function syncAll() {
-  if (syncRunning || !state.tokens.microsoft || !state.tokens.google) return;
+  if (syncRunning || !state.monitors.length) return;
   syncRunning = true;
   try {
-    for (const monitor of state.monitors) {
-      try {
-        await readMonitorDelta(monitor);
-        await processMonitorQueue(monitor);
-      } catch (error) {
-        monitor.lastError = publicError(error);
-        monitor.lastErrorAt = new Date().toISOString();
-        logEvent('error', `Syncfehler für ${safeFileName(monitor.teamName)} / ${safeFileName(monitor.channelName)}: ${publicError(error)}`);
-        await saveState();
-      }
-    }
+    for (const monitor of state.monitors) await syncMonitor(monitor);
   } finally {
     syncRunning = false;
   }
 }
 
-function summaryState() {
+function publicMonitor(monitor) {
   return {
-    microsoft: state.profiles.microsoft ? { connected: true, name: state.profiles.microsoft.displayName || state.profiles.microsoft.userPrincipalName || state.profiles.microsoft.mail } : { connected: false },
-    google: state.profiles.google ? { connected: true, name: state.profiles.google.name || state.profiles.google.email } : { connected: false },
-    googleFolder: state.googleFolderId ? 'Teams PDFs' : null,
+    id: monitor.id,
+    label: monitor.label,
+    startedAt: monitor.startedAt,
+    lastSyncAt: monitor.lastSyncAt || null,
+    pending: monitor.pending?.length || 0,
+    lastError: monitor.lastError || null,
   };
 }
 
-async function api(req, res, pathname, url) {
-  const apiPath = pathname.slice(`${BASE_PATH}/api`.length) || '/';
+async function api(req, res, pathname) {
+  const apiPath = pathname.slice((BASE_PATH + '/api').length) || '/';
   if (req.method === 'GET' && apiPath === '/health') return sendJson(res, 200, { ok: true });
   if (req.method === 'GET' && apiPath === '/session') {
-    return sendJson(res, 200, { authenticated: isAuthenticated(req), connections: isAuthenticated(req) ? summaryState() : null });
+    return sendJson(res, 200, { authenticated: isAuthenticated(req), browserRemoteUrl: BROWSER_REMOTE_URL });
   }
   if (req.method === 'POST' && apiPath === '/login') {
     if (!clientOriginAllowed(req)) return sendJson(res, 403, { error: 'Ungültiger Origin.' });
@@ -659,6 +662,7 @@ async function api(req, res, pathname, url) {
     setSessionCookie(res, issueSession());
     return sendJson(res, 200, { authenticated: true });
   }
+
   if (!isAuthenticated(req)) return sendJson(res, 401, { error: 'Bitte anmelden.' });
   if (!clientOriginAllowed(req) && req.method !== 'GET') return sendJson(res, 403, { error: 'Ungültiger Origin.' });
 
@@ -666,78 +670,63 @@ async function api(req, res, pathname, url) {
     clearSessionCookie(res);
     return sendJson(res, 200, { ok: true });
   }
-  if (req.method === 'GET' && apiPath === '/connections') return sendJson(res, 200, summaryState());
-  if (req.method === 'GET' && apiPath === '/teams') {
-    const teams = await graphCollection('/me/joinedTeams');
-    return sendJson(res, 200, { teams });
+  if (req.method === 'GET' && apiPath === '/browser/status') {
+    try {
+      const connected = await getBrowser();
+      return sendJson(res, 200, { connected: true, pageCount: connected.context.pages().length, remoteUrl: BROWSER_REMOTE_URL });
+    } catch (error) {
+      return sendJson(res, 200, { connected: false, remoteUrl: BROWSER_REMOTE_URL, error: publicError(error) });
+    }
   }
-  const channelsMatch = apiPath.match(/^\/teams\/([^/]+)\/channels$/);
-  if (req.method === 'GET' && channelsMatch) {
-    const channels = (await channelCollection(decodeURIComponent(channelsMatch[1])))
-      .filter((channel) => channel.membershipType === 'standard');
-    return sendJson(res, 200, { channels });
-  }
-  if (req.method === 'GET' && apiPath === '/notebooks') {
-    const notebooks = await graphCollection('/me/onenote/notebooks?$select=id,displayName,isDefault');
-    return sendJson(res, 200, { notebooks: notebooks.map(({ id, displayName, isDefault }) => ({ id, displayName, isDefault })) });
+  if (req.method === 'POST' && apiPath === '/browser/open') {
+    const body = await readBody(req);
+    await openBrowserPage(String(body.target || ''));
+    return sendJson(res, 200, { ok: true });
   }
   if (req.method === 'GET' && apiPath === '/monitors') {
-    return sendJson(res, 200, { monitors: state.monitors.map((monitor) => ({
-      id: monitor.id, teamName: monitor.teamName, channelName: monitor.channelName,
-      startedAt: monitor.startedAt, lastSyncAt: monitor.lastSyncAt || null,
-      pending: monitor.pending?.length || 0, lastError: monitor.lastError || null,
-    })) });
+    return sendJson(res, 200, { monitors: state.monitors.map(publicMonitor) });
   }
   if (req.method === 'POST' && apiPath === '/monitors') {
-    if (!state.tokens.google) return sendJson(res, 409, { error: 'Verbinde zuerst Google Drive, damit neue Dateien direkt gesichert werden können.' });
     const body = await readBody(req);
-    if (!body.teamId || !body.channelId) return sendJson(res, 400, { error: 'Team und Kanal sind erforderlich.' });
-    if (state.monitors.some((monitor) => monitor.teamId === body.teamId && monitor.channelId === body.channelId)) {
-      return sendJson(res, 409, { error: 'Dieser Kanal wird bereits überwacht.' });
+    const sourceUrl = validateSharePointUrl(body.sourceUrl);
+    const driveUrl = validateDriveUrl(body.driveUrl);
+    const label = safeFileName(body.label || 'Schulordner');
+    if (state.monitors.some((item) => item.sourceUrl === sourceUrl && item.driveUrl === driveUrl)) {
+      return sendJson(res, 409, { error: 'Diese Ordnerverbindung wird bereits überwacht.' });
     }
-    const channels = await channelCollection(body.teamId);
-    const channel = channels.find((entry) => entry.id === body.channelId);
-    if (!channel) return sendJson(res, 404, { error: 'Kanal ist nicht verfügbar. Prüfe, ob du Mitglied des Teams bist.' });
-    if (channel.membershipType !== 'standard') return sendJson(res, 400, { error: 'Aktuell werden nur Standardkanäle überwacht; private und freigegebene Kanäle werden ausgelassen.' });
-    const folder = await graph(`/teams/${encodeURIComponent(body.teamId)}/channels/${encodeURIComponent(body.channelId)}/filesFolder`);
-    if (!folder.driveId || !folder.id) throw new Error('Microsoft Graph hat keinen Teams-Dateiordner geliefert.');
-    const delta = await graph(`/drives/${encodeURIComponent(folder.driveId)}/items/${encodeURIComponent(folder.id)}/delta?token=latest`);
-    if (!delta['@odata.deltaLink']) throw new Error('Microsoft Graph hat keinen Startpunkt für die Dateiüberwachung geliefert.');
-    const teamName = String(body.teamName || 'Team').slice(0, 160);
     const monitor = {
-      id: crypto.randomUUID(), teamId: body.teamId, channelId: body.channelId,
-      teamName, channelName: channel.displayName || String(body.channelName || 'Kanal').slice(0, 160),
-      driveId: folder.driveId, folderId: folder.id, deltaUrl: delta['@odata.deltaLink'],
-      startedAt: new Date().toISOString(), pending: [], imported: {},
+      id: crypto.randomUUID(),
+      label,
+      sourceUrl,
+      driveUrl,
+      startedAt: new Date().toISOString(),
+      pending: [],
+      seen: {},
     };
+    const currentFiles = await scanSharePointFolder(monitor);
+    for (const file of currentFiles) {
+      monitor.seen[file.key] = { name: file.name, status: 'baseline', discoveredAt: monitor.startedAt };
+    }
+    monitor.lastSyncAt = new Date().toISOString();
     state.monitors.push(monitor);
     await saveState();
-    logEvent('info', `Kanal wird überwacht: ${safeFileName(monitor.teamName)} / ${safeFileName(monitor.channelName)}. Vorhandene Dateien werden übersprungen.`);
-    return sendJson(res, 201, { monitor: { id: monitor.id, teamName: monitor.teamName, channelName: monitor.channelName } });
+    logEvent('info', 'Ordner wird überwacht: ' + label + '. Vorhandene Dateien werden übersprungen.', { monitor: label });
+    return sendJson(res, 201, { monitor: publicMonitor(monitor), existingFiles: currentFiles.length });
   }
   const removeMonitor = apiPath.match(/^\/monitors\/([^/]+)$/);
   if (req.method === 'DELETE' && removeMonitor) {
-    state.monitors = state.monitors.filter((monitor) => monitor.id !== decodeURIComponent(removeMonitor[1]));
+    const id = decodeURIComponent(removeMonitor[1]);
+    state.monitors = state.monitors.filter((monitor) => monitor.id !== id);
     await saveState();
     return sendJson(res, 200, { ok: true });
   }
   if (req.method === 'POST' && apiPath === '/sync') {
-    if (!state.tokens.microsoft || !state.tokens.google) return sendJson(res, 409, { error: 'Verbinde Microsoft und Google Drive, bevor du synchronisierst.' });
+    if (!state.monitors.length) return sendJson(res, 409, { error: 'Füge zuerst einen Ordner hinzu.' });
     void syncAll();
     return sendJson(res, 202, { ok: true, started: true });
   }
-  if (req.method === 'GET' && apiPath === '/logs') return sendJson(res, 200, { logs: state.logs.slice(0, 50) });
-  if (req.method === 'DELETE' && apiPath === '/connections/microsoft') {
-    state.tokens.microsoft = null; state.profiles.microsoft = null; state.monitors = [];
-    await saveState();
-    logEvent('info', 'Microsoft-Konto getrennt; Kanalüberwachungen entfernt.');
-    return sendJson(res, 200, { ok: true });
-  }
-  if (req.method === 'DELETE' && apiPath === '/connections/google') {
-    state.tokens.google = null; state.profiles.google = null; state.googleFolderId = null;
-    await saveState();
-    logEvent('info', 'Google-Konto getrennt. Bereits hochgeladene Drive-Dateien bleiben erhalten.');
-    return sendJson(res, 200, { ok: true });
+  if (req.method === 'GET' && apiPath === '/logs') {
+    return sendJson(res, 200, { logs: state.logs.slice(0, 50) });
   }
   return sendJson(res, 404, { error: 'API-Route nicht gefunden.' });
 }
@@ -750,42 +739,45 @@ const assets = new Map([
 async function handle(req, res) {
   const url = new URL(req.url, PUBLIC_BASE_URL);
   let pathname;
-  try { pathname = decodeURIComponent(url.pathname); }
-  catch { return sendText(res, 400, 'Ungültiger URL-Pfad.'); }
+  try {
+    pathname = decodeURIComponent(url.pathname);
+  } catch {
+    return sendText(res, 400, 'Ungültiger URL-Pfad.');
+  }
   if (pathname === BASE_PATH && BASE_PATH) {
-    res.writeHead(308, { Location: `${BASE_PATH}/` });
+    res.writeHead(308, { Location: BASE_PATH + '/' });
     return res.end();
   }
-  if (!pathname.startsWith(`${BASE_PATH}/`) && pathname !== BASE_PATH) return sendText(res, 404, 'Nicht gefunden.');
-  if (pathname.startsWith(`${BASE_PATH}/oauth/`)) {
-    const match = pathname.slice(BASE_PATH.length).match(/^\/oauth\/(microsoft|google)\/(start|callback)$/);
-    if (!match) return sendText(res, 404, 'OAuth-Route nicht gefunden.');
-    const [, provider, action] = match;
+  if (!pathname.startsWith(BASE_PATH + '/') && pathname !== BASE_PATH) return sendText(res, 404, 'Nicht gefunden.');
+  if (pathname.startsWith(BASE_PATH + '/api/')) {
     try {
-      if (action === 'start') return await startOAuth(provider, req, res);
-      return await oauthCallback(provider, req, res, url);
+      return await api(req, res, pathname);
     } catch (error) {
-      logEvent('error', `OAuth ${provider}: ${publicError(error)}`);
-      return sendText(res, error.statusCode || 500, publicError(error));
-    }
-  }
-  if (pathname.startsWith(`${BASE_PATH}/api/`)) {
-    try { return await api(req, res, pathname, url); }
-    catch (error) {
-      const status = error.statusCode || (error.message?.includes('nicht verbunden') ? 401 : 500);
+      const status = error.statusCode || (error.message?.includes('nicht angemeldet') ? 401 : 500);
       return sendJson(res, status, { error: publicError(error) });
     }
   }
-  if (pathname === `${BASE_PATH}/` || pathname === BASE_PATH) {
+  if (pathname === BASE_PATH + '/' || pathname === BASE_PATH) {
     const body = await fs.readFile(path.join(__dirname, 'public/index.html'));
-    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': body.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" });
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': body.length,
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    });
     return res.end(body);
   }
   const relative = pathname.slice(BASE_PATH.length);
   if (assets.has(relative)) {
     const [filename, contentType] = assets.get(relative);
     const body = await fs.readFile(path.join(__dirname, filename));
-    res.writeHead(200, { 'Content-Type': contentType, 'Content-Length': body.length, 'Cache-Control': 'public, max-age=300', 'X-Content-Type-Options': 'nosniff' });
+    res.writeHead(200, {
+      'Content-Type': contentType,
+      'Content-Length': body.length,
+      'Cache-Control': 'public, max-age=300',
+      'X-Content-Type-Options': 'nosniff',
+    });
     return res.end(body);
   }
   return sendText(res, 404, 'Nicht gefunden.');
@@ -796,11 +788,13 @@ if (!process.env.APP_PASSWORD || process.env.APP_PASSWORD.length < 14) {
   process.exit(1);
 }
 
-try { await loadState(); }
-catch (error) {
+try {
+  await loadState();
+} catch (error) {
   console.error(error.message);
   process.exit(1);
 }
+
 const server = http.createServer((req, res) => {
   void handle(req, res).catch((error) => {
     console.error('request failed:', error);
@@ -811,22 +805,20 @@ const server = http.createServer((req, res) => {
 server.headersTimeout = 15_000;
 server.requestTimeout = 120_000;
 server.keepAliveTimeout = 5_000;
-server.listen(PORT, HOST, () => console.log(`Teams / OneNote / Drive Sync listening on ${HOST}:${PORT}${BASE_PATH}`));
+server.listen(PORT, HOST, () => console.log('SchulSync listening on ' + HOST + ':' + PORT + BASE_PATH));
 
 const syncTimer = setInterval(() => { void syncAll(); }, 60_000);
 syncTimer.unref();
 setTimeout(() => { void syncAll(); }, 10_000).unref();
-
-for (const [key, pending] of pendingOAuth) if (pending.expiresAt < Date.now()) pendingOAuth.delete(key);
 setInterval(() => {
   const now = Date.now();
-  for (const [key, pending] of pendingOAuth) if (pending.expiresAt < now) pendingOAuth.delete(key);
   for (const [key, attempts] of loginAttempts) if (attempts.resetAt < now) loginAttempts.delete(key);
 }, 60_000).unref();
 
 async function shutdown() {
   clearInterval(syncTimer);
   await saveState().catch(() => {});
+  if (browser?.isConnected()) await browser.close().catch(() => {});
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(1), 10_000).unref();
 }

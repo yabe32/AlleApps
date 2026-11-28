@@ -1,69 +1,40 @@
 # SchulSync
 
-Verbindet ein Microsoft-Schulkonto mit Google Drive. Neue Dateien in ausgewaehlten Teams-Standardkanaelen werden erkannt, bei Bedarf lokal mit LibreOffice in PDF umgewandelt und in den Drive-Ordner `Teams PDFs` geladen. Der Abgleich laeuft etwa einmal pro Minute.
+SchulSync beobachtet einen Teams-Dateiordner über die SharePoint-Weboberfläche und kopiert neu auftauchende Dateien als PDF in einen Google-Drive-Ordner. Es verwendet dafür das persistente Chromium-Profil aus dem Browser-Container. Es werden keine Microsoft- oder Google-Passwörter in SchulSync gespeichert und es gibt keine OAuth-/Graph-Anmeldung.
 
-Beim Hinzufuegen eines Kanals setzt SchulSync einen Graph-Delta-Startmarker. Vorhandene Dateien werden deshalb nicht importiert. Teams-Dateien werden nicht veraendert oder geloescht. Private und freigegebene Kanaele werden ausgelassen, damit ein vom Graph-Endpunkt zurueckgegebenes Team-Laufwerk nicht versehentlich weitere Kanaele erfasst.
+## Einrichten und anmelden
 
-OneNote wird ueber dasselbe Microsoft-Konto verbunden. Die App kann die Notizbuchnamen anzeigen; OneNote-Seiten werden nicht synchronisiert.
+1. In SchulSync anmelden.
+2. **Chromium-Browser öffnen** wählen und dich dort normal bei Microsoft Teams sowie Google Drive anmelden. MFA erledigst du direkt auf den jeweiligen Webseiten.
+3. Zurück in SchulSync mit **Teams im Browser öffnen** den gewünschten Kanal öffnen. In Teams bei **Dateien** den Befehl **In SharePoint öffnen** verwenden und die Adresse des Dateiordners kopieren.
+4. In Google Drive den gewünschten Zielordner öffnen und seine URL kopieren.
+5. In SchulSync beide Ordneradressen und einen Namen eintragen.
 
-## OAuth einrichten
+Der Teams-Quellordner muss eine SharePoint-Adresse unter *.sharepoint.com sein. Ein Freigabelink mit „Jeder mit dem Link“ ist nicht erforderlich; nutze die Ordneradresse, die Teams beim Öffnen in SharePoint zeigt. Als Drive-Ziel wird eine URL der Form https://drive.google.com/drive/folders/... erwartet.
 
-### Microsoft Entra
+Beim Hinzufügen wird der aktuelle Dateiinhalt als Ausgangsbestand markiert und nicht kopiert. Danach prüft SchulSync ungefähr jede Minute auf neu auftauchende Dateien. PDF, Word, Excel, PowerPoint und OpenDocument werden unterstützt; Office-Dateien werden mit LibreOffice umgewandelt. Andere Dateitypen und Dateien über 40 MB werden im Protokoll als übersprungen bzw. Fehler angezeigt. Bereits in Drive gespeicherte PDFs bleiben erhalten, wenn eine Überwachung entfernt wird.
 
-- App-Typ: Konten in Organisationsverzeichnissen, Webplattform.
-- Redirect URI: `https://webgbt.duckdns.org/schulsync/oauth/microsoft/callback`
-- Delegierte Microsoft Graph Berechtigungen: `User.Read`, `Team.ReadBasic.All`, `Channel.ReadBasic.All`, `Files.Read.All`, `Notes.Read`.
-- Benutzerzustimmung ist von der Entra-Konfiguration der Schule abhaengig. Es gibt hier keinen Weg, eine Admin-Sperre zu umgehen.
+## Browserprofil, Datenschutz und Grenzen
 
-`Files.Read.All` ermoeglicht technisch den Lesezugriff auf Dateien, die das angemeldete Schulkonto lesen kann. SchulSync ruft in seiner Sync-Logik nur Dateien aus den ausgewaehlten Kanaelen ab.
+Chromium verwendet ein separates Profil unter /config/schulsync-profile; dein vorhandenes Standardprofil bleibt liegen. Die Browser-Sitzung und ihre Cookies liegen dauerhaft im Browser-Konfigurationsvolume. Das SchulSync-Datenvolume enthält die Ordnerüberwachungen und das Protokoll. Die bisherige OAuth-Datei state.json wird nicht überschrieben; der neue Browsermodus verwendet browser-state.json. Alte OAuth-Überwachungen müssen einmalig als Ordnerverbindungen neu angelegt werden.
 
-### Google Cloud
+Der Browser-Remotezugang wird weiterhin durch den bestehenden Caddy-Block unter https://browseer.duckdns.org geschützt. Der interne CDP-Port wird nicht auf dem Host veröffentlicht und ist nur zwischen SchulSync und Chromium in einem isolierten Docker-Netz erreichbar. Das Downloadvolume ist ebenfalls nur an diese Container angeschlossen.
 
-- Google Drive API aktivieren.
-- OAuth-Client vom Typ Webanwendung erstellen.
-- Redirect URI: `https://webgbt.duckdns.org/schulsync/oauth/google/callback`
-- Beantragter Drive-Scope: `drive.file`.
+Die Teams-/Google-Webseiten können ihre Oberfläche ändern. Wenn SchulSync eine Datei- oder Upload-Schaltfläche nicht mehr erkennt, kann die Übertragung pausieren, bis die Automatisierung angepasst wird. Eine abgelaufene Sitzung oder MFA muss im Browser manuell erneuert werden. SchulSync umgeht keine Freigabe- oder Conditional-Access-Regeln. Prüfe vor dem Kopieren von Schuldateien in ein privates Drive die Vorgaben deiner Schule. OneNote-Seiten werden nicht synchronisiert.
 
 ## Serverkonfiguration
 
-Auf dem Server OAuth-Client-IDs und -Schluessel eintragen:
+Die bestehende /root/schulsync/.env bleibt bestehen. Für den Browsermodus wird nur APP_PASSWORD benötigt; vorhandene OAuth-Variablen werden nicht mehr verwendet. Das vorhandene Passwort muss mindestens 14 Zeichen lang bleiben.
 
-```bash
-sudo install -d -m 700 /root/schulsync
-sudo nano /root/schulsync/.env
-sudo chmod 600 /root/schulsync/.env
-```
+Die Dienste starten über das zentrale Compose-Projekt in /opt/schule-apps. Nach einem Update:
 
-Dateiinhalt:
+    cd /opt/schule-apps
+    git pull --ff-only
+    docker compose --env-file /root/privatraum/.env config --quiet
+    docker compose --env-file /root/privatraum/.env up -d --build schulsync browser browser-cdp-bridge
+    docker compose --env-file /root/privatraum/.env ps schulsync browser browser-cdp-bridge
+    docker compose --env-file /root/privatraum/.env logs --tail=80 schulsync browser browser-cdp-bridge
 
-```dotenv
-APP_PASSWORD=ein-langes-einmaliges-passwort-mit-mindestens-14-zeichen
-TOKEN_ENCRYPTION_KEY=64_hex_zeichen_aus_openssl_rand_hex_32
-MICROSOFT_TENANT=organizations
-MICROSOFT_CLIENT_ID=
-MICROSOFT_CLIENT_SECRET=
-GOOGLE_CLIENT_ID=
-GOOGLE_CLIENT_SECRET=
-```
+Compose startet dabei auch den einmaligen Volume-Rechte-Dienst für schule_schulsync_downloads. Chromium muss mit PUID=1000 und PGID=1000 laufen, damit beide Container das gemeinsame Downloadvolume lesen und schreiben können. Wenn die Browser-UID/GID angepasst wurde, muss auch der Rechte-Dienst entsprechend angepasst werden.
 
-`TOKEN_ENCRYPTION_KEY` einmal mit `openssl rand -hex 32` erzeugen. Nicht nach dem ersten Start aendern. `.env` und das Docker-Volume `schule_schulsync_data` gehoeren gemeinsam in ein geschuetztes Backup. Das Volume enthaelt den OAuth-/Sync-Zustand; die Tokens liegen AES-GCM-verschluesselt darin.
-
-Nach dem Push:
-
-```bash
-cd /opt/schule-apps
-git pull --ff-only
-docker compose --env-file /root/privatraum/.env config --quiet
-docker compose --env-file /root/privatraum/.env up -d --build schulsync
-docker compose --env-file /root/privatraum/.env ps schulsync
-```
-
-Den passenden `webgbt.duckdns.org`-Caddy-Block samt `/schulsync`-Handler aus `gateway/Caddyfile.snippet` in die bestehende `/etc/caddy/Caddyfile` uebernehmen. Danach pruefen und laden:
-
-```bash
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-curl -I https://webgbt.duckdns.org/schulsync/
-```
-
-Nur PDFs und gaengige Word-, Excel-, PowerPoint- sowie OpenDocument-Formate werden verarbeitet. Dateien ueber 40 MB oder nicht unterstuetzte Dateitypen erscheinen als Fehler im Protokoll. Die Originale in Teams bleiben erhalten; eine Kopie in ein privates Google Drive sollte nur erfolgen, wenn die Schulregeln das erlauben.
+Die SchulSync-Seite bleibt unter https://webgbt.duckdns.org/schulsync/; für den Browser-Login verwendest du https://browseer.duckdns.org.

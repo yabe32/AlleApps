@@ -14,16 +14,19 @@
         <a class="brand" href="/schulsync/" aria-label="SchulSync Startseite">
           <span class="brand-mark">S</span><span>SchulSync</span>
         </a>
-        <button id="logout-button" class="quiet-button hidden" type="button">Abmelden</button>
+        <div class="top-actions">
+          <a id="browser-link" class="quiet-button hidden" href="https://browseer.duckdns.org" target="_blank" rel="noopener noreferrer">Chromium öffnen</a>
+          <button id="logout-button" class="quiet-button hidden" type="button">Abmelden</button>
+        </div>
       </header>
 
       <section id="login-view" class="login-view hidden">
         <div class="login-card">
           <div class="eyebrow">DEIN SCHULMATERIAL, AN EINEM ORT</div>
           <h1>Willkommen bei SchulSync</h1>
-          <p>Verbinde dein Microsoft-Schulkonto und Google Drive. Neue Dateien in ausgewählten Teams-Kanälen werden als PDF in Drive abgelegt.</p>
+          <p>Melde dich an, um dein Chromium-Profil einzurichten und Teams-Dateiordner mit Google Drive zu verbinden.</p>
           <form id="login-form">
-            <label for="password">App-Passwort</label>
+            <label for="password">SchulSync-App-Passwort</label>
             <input id="password" name="password" type="password" autocomplete="current-password" required />
             <button class="primary-button full-width" type="submit">Anmelden</button>
             <div id="login-error" class="notice error hidden" role="alert"></div>
@@ -33,58 +36,59 @@
 
       <section id="app-view" class="hidden">
         <div class="intro">
-          <div class="eyebrow">DEINE KONTEN UND SYNCHRONISIERUNGEN</div>
-          <h1>Dein Schulmaterial im Überblick</h1>
-          <p>SchulSync prüft überwachte Teams-Kanäle regelmäßig. Wenn eine neue Datei erscheint, wandelt die App unterstützte Dokumente in PDF um und legt sie in deinem Google Drive im Ordner <strong>Teams PDFs</strong> ab.</p>
+          <div class="eyebrow">BROWSERGESTÜTZTE DATEIÜBERTRAGUNG</div>
+          <h1>Teams-Dateien automatisch in Drive sichern</h1>
+          <p>SchulSync verwendet eine Chromium-Sitzung, in der du dich selbst bei Microsoft und Google anmeldest. Neue Dateien aus einem SharePoint-Ordner werden regelmäßig erkannt, unterstützte Office-Dateien in PDF umgewandelt und in deinen ausgewählten Drive-Ordner hochgeladen.</p>
         </div>
 
         <div id="toast" class="notice hidden" role="status"></div>
 
         <section class="section-block">
-          <div class="section-heading"><div><div class="eyebrow">VERBINDUNGEN</div><h2>Konten</h2></div></div>
-          <div class="connection-grid">
-            <article class="connection-card">
-              <div class="connection-icon microsoft-icon">M</div>
-              <div class="connection-copy"><h3>Microsoft Teams &amp; OneNote</h3><p id="microsoft-status">Nicht verbunden</p></div>
-              <div class="connection-actions"><button id="microsoft-connect" class="primary-button" type="button">Microsoft verbinden</button><button id="microsoft-disconnect" class="link-button hidden" type="button">Trennen</button></div>
-            </article>
-            <article class="connection-card">
-              <div class="connection-icon google-icon">G</div>
-              <div class="connection-copy"><h3>Google Drive</h3><p id="google-status">Nicht verbunden</p></div>
-              <div class="connection-actions"><button id="google-connect" class="primary-button" type="button">Google verbinden</button><button id="google-disconnect" class="link-button hidden" type="button">Trennen</button></div>
-            </article>
+          <div class="section-heading">
+            <div><div class="eyebrow">ANMELDUNG</div><h2>Dein Browser</h2></div>
+            <span id="browser-status" class="status-pill">Verbindung wird geprüft …</span>
           </div>
-          <div class="onetone-panel">
-            <div><h3>OneNote-Notizbücher</h3><p>Die Verbindung nutzt dasselbe Microsoft-Konto. Hier werden nur die Namen deiner Notizbücher angezeigt.</p></div>
-            <button id="notebooks-button" class="secondary-button" type="button" disabled>Notizbücher laden</button>
+          <div class="browser-actions">
+            <a id="open-browser" class="primary-button" href="https://browseer.duckdns.org" target="_blank" rel="noopener noreferrer">Chromium-Browser öffnen</a>
+            <button id="open-teams" class="secondary-button" type="button">Teams im Browser öffnen</button>
+            <button id="open-drive" class="secondary-button" type="button">Google Drive öffnen</button>
           </div>
-          <ul id="notebooks-list" class="notebook-list hidden"></ul>
+          <p class="help-text">Melde dich im Chromium bei Teams und Google Drive an. Das Profil bleibt auf dem Server gespeichert. SchulSync speichert keine Microsoft- oder Google-Passwörter. Bei MFA oder einer abgelaufenen Sitzung meldest du dich dort erneut an.</p>
         </section>
 
-        <section id="watch-section" class="section-block">
-          <div class="section-heading"><div><div class="eyebrow">AUTOMATISCHER IMPORT</div><h2>Teams-Kanäle überwachen</h2></div><button id="sync-button" class="secondary-button" type="button">Jetzt synchronisieren</button></div>
-          <div class="setup-note"><strong>Beim Hinzufügen:</strong> Bereits vorhandene Dateien werden übersprungen. Ab dann erkannte neue oder geänderte Dateien werden synchronisiert. Die Dateien in Teams bleiben unverändert.</div>
-          <div class="setup-note"><strong>Kanaltypen:</strong> Aktuell werden nur Standardkanaele angeboten. Private und freigegebene Kanaele bleiben ausgeblendet, damit beim Delta-Abgleich keine Dateien aus anderen Kanaelen erfasst werden.</div>
-          <div class="channel-picker">
-            <label>Team<select id="team-select"><option value="">Team auswählen</option></select></label>
-            <label>Kanal<select id="channel-select" disabled><option value="">Erst ein Team auswählen</option></select></label>
-            <button id="add-monitor" class="primary-button" type="button" disabled>Kanal hinzufügen</button>
-            <button id="load-teams" class="secondary-button" type="button">Teams laden</button>
+        <section class="section-block">
+          <div class="section-heading">
+            <div><div class="eyebrow">ORDNER VERBINDEN</div><h2>Teams-Ordner überwachen</h2></div>
+            <button id="sync-button" class="secondary-button" type="button">Jetzt prüfen</button>
           </div>
-          <div id="team-error" class="notice error hidden" role="alert"></div>
-          <div class="monitor-heading"><h3>Überwachte Kanäle</h3><span id="monitor-count" class="count-pill">0</span></div>
-          <div id="monitors-empty" class="empty-state">Noch kein Kanal wird überwacht.</div>
+          <div class="setup-note">
+            <strong>So findest du die Teams-Ordneradresse:</strong> Öffne in Teams den Kanal, wähle <em>Dateien</em> und dann <em>In SharePoint öffnen</em>. Kopiere die Adresse dieses Ordners. In Google Drive öffne den Zielordner und kopiere dessen URL.
+          </div>
+          <form id="monitor-form" class="monitor-form">
+            <label for="monitor-label">Name für diese Verbindung
+              <input id="monitor-label" name="label" maxlength="120" placeholder="z. B. Latein – Klasse 10" required />
+            </label>
+            <label for="source-url">Teams-Dateiordner (SharePoint-URL)
+              <input id="source-url" name="sourceUrl" type="url" inputmode="url" placeholder="https://schule.sharepoint.com/..." required />
+            </label>
+            <label for="drive-url">Zielordner (Google-Drive-URL)
+              <input id="drive-url" name="driveUrl" type="url" inputmode="url" placeholder="https://drive.google.com/drive/folders/..." required />
+            </label>
+            <button id="add-monitor" class="primary-button" type="submit">Ordner hinzufügen</button>
+            <div id="form-error" class="notice error hidden" role="alert"></div>
+          </form>
+          <p class="help-text">Beim Hinzufügen werden die bereits vorhandenen Dateien als Ausgangsbestand markiert und nicht kopiert. Danach werden neu auftauchende Dateien ungefähr jede Minute geprüft. Unterstützte Dokumente bis 40 MB werden als PDF übertragen.</p>
+          <div class="monitor-heading"><h3>Überwachte Ordner</h3><span id="monitor-count" class="count-pill">0</span></div>
+          <div id="monitors-empty" class="empty-state">Noch kein Ordner wird überwacht.</div>
           <div id="monitors-list" class="monitor-list"></div>
         </section>
 
-        <p class="scope-note">Microsoft erteilt der App ein Leserecht fÃ¼r Dateien, auf die dein Schulkonto zugreifen darf. SchulSync ruft Dateien nur in den von dir Ã¼berwachten KanÃ¤len ab. Schulrichtlinien kÃ¶nnen die Freigabe sperren.</p>
-
         <section class="section-block activity-section">
-          <div class="section-heading"><div><div class="eyebrow">LETZTE AKTIVITÄTEN</div><h2>Synchronisierungsprotokoll</h2></div></div>
+          <div class="section-heading"><div><div class="eyebrow">LETZTE AKTIVITÄTEN</div><h2>Protokoll</h2></div></div>
           <div id="logs-list" class="logs-list"><div class="empty-state">Noch keine Aktivitäten.</div></div>
         </section>
 
-        <footer>Deine OAuth-Tokens werden verschlüsselt im App-Datenvolume gespeichert. SchulSync liest nur die Teams-Dateien, auf die dein Schulkonto Zugriff hat.</footer>
+        <p class="scope-note">Die Anmeldung läuft über die normalen Microsoft- und Google-Webseiten. SchulSync überträgt nur Dateien aus den von dir eingetragenen Ordnern. Beachte die Regeln deiner Schule, bevor du Schulmaterial in ein privates Google Drive kopierst. Browser- und Überwachungsdaten bleiben auf dem Server.</p>
       </section>
     </main>
   </body>

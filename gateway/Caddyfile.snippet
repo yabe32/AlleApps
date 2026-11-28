@@ -21,8 +21,9 @@ webgbt.duckdns.org {
 # Vor dem Aktivieren interaktiv `caddy hash-password` ausfuehren und den
 # Platzhalter durch den erzeugten Hash ersetzen. Keinen Klartext speichern.
 #
+# Der installierte Caddy meldete "basic_auth" als unbekannt; daher hier die alte Syntax.
 # browseer.duckdns.org {
-#	basic_auth {
+#	basicauth {
 #		browser REPLACE_WITH_CADDY_PASSWORD_HASH
 #	}
 #	reverse_proxy 127.0.0.1:3000

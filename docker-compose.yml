@@ -36,12 +36,23 @@ services:
       - /root/schulsync/.env
     environment:
       PUBLIC_BASE_URL: https://webgbt.duckdns.org/schulsync
+      BROWSER_REMOTE_URL: https://browseer.duckdns.org
+      BROWSER_CDP_ENDPOINT: http://browser:9223
+      DOWNLOAD_DIR: /schulsync-downloads
       BASE_PATH: /schulsync
       MAX_FILE_MB: '40'
     ports:
       - '127.0.0.1:3103:3003'
     volumes:
       - schulsync_data:/data
+      - schulsync_downloads:/schulsync-downloads
+    networks:
+      - schulsync_cdp
+    depends_on:
+      schulsync-downloads-init:
+        condition: service_completed_successfully
+      browser-cdp-bridge:
+        condition: service_started
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m
@@ -71,6 +82,14 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 128
 
+  schulsync-downloads-init:
+    image: busybox:1.37.0
+    restart: "no"
+    network_mode: none
+    command: ["sh", "-c", "chown 1000:1000 /downloads && chmod 0770 /downloads"]
+    volumes:
+      - schulsync_downloads:/downloads
+
   browser:
     image: lscr.io/linuxserver/chromium:latest
     restart: unless-stopped
@@ -79,12 +98,30 @@ services:
       PGID: ${PGID:-1000}
       TZ: Europe/Berlin
       LC_ALL: de_DE.UTF-8
+      CHROME_CLI: --user-data-dir=/config/schulsync-profile --remote-debugging-port=9222
     volumes:
       - ${BROWSER_CONFIG_DIR:-./Browser/Browser/config}:/config
+      - schulsync_downloads:/schulsync-downloads
     ports:
       - '127.0.0.1:3000:3000'
       - '127.0.0.1:3001:3001'
+    networks:
+      default: {}
+      schulsync_cdp:
+        ipv4_address: 10.254.254.2
+    depends_on:
+      schulsync-downloads-init:
+        condition: service_completed_successfully
     shm_size: 1gb
+
+  browser-cdp-bridge:
+    image: alpine/socat:1.8.1.3
+    restart: unless-stopped
+    depends_on:
+      browser:
+        condition: service_started
+    network_mode: service:browser
+    command: ["TCP-LISTEN:9223,fork,reuseaddr,bind=10.254.254.2", "TCP:127.0.0.1:9222"]
 
 volumes:
   privatraum_data:
@@ -92,3 +129,12 @@ volumes:
     name: privatraum_app_data
   schulsync_data:
     name: schule_schulsync_data
+  schulsync_downloads:
+    name: schule_schulsync_downloads
+
+networks:
+  schulsync_cdp:
+    internal: true
+    ipam:
+      config:
+        - subnet: 10.254.254.0/29
