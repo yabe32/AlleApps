@@ -37,7 +37,8 @@ services:
     environment:
       PUBLIC_BASE_URL: https://webgbt.duckdns.org/schulsync
       BROWSER_REMOTE_URL: https://browseer.duckdns.org
-      BROWSER_CDP_ENDPOINT: http://browser:9223
+      # Chromium DevTools accepts only IP addresses or localhost in the Host header.
+      BROWSER_CDP_ENDPOINT: http://10.254.254.2:9223
       DOWNLOAD_DIR: /schulsync-downloads
       BASE_PATH: /schulsync
       MAX_FILE_MB: '40'
