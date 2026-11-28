@@ -676,6 +676,7 @@ async function processQueuedFile(monitor, item) {
 function enqueueNewFiles(monitor, files) {
   monitor.seen ||= {};
   monitor.pending ||= [];
+  let added = 0;
   for (const file of files) {
     if (monitor.seen[file.key]) continue;
     monitor.seen[file.key] = { name: file.name, status: 'queued', discoveredAt: new Date().toISOString() };
@@ -689,7 +690,15 @@ function enqueueNewFiles(monitor, files) {
       attempts: 0,
       retryAt: null,
     });
+    added += 1;
   }
+  return added;
+}
+
+function enqueueBaselineFiles(monitor, files) {
+  const existingFiles = files.filter((file) => monitor.seen?.[file.key]?.status === 'baseline');
+  for (const file of existingFiles) delete monitor.seen[file.key];
+  return enqueueNewFiles(monitor, existingFiles);
 }
 
 async function syncMonitor(monitor) {
@@ -710,10 +719,15 @@ async function syncMonitor(monitor) {
         };
       }
       monitor.recursiveBaselineInitialized = true;
-      logEvent('info', 'Unterordner wurden ergänzt; vorhandene Dateien darin werden als Bestand übernommen.', { monitor: monitor.label });
+      logEvent('info', 'Unterordner wurden in die Überwachung aufgenommen.', { monitor: monitor.label });
     }
+    const baselineCount = enqueueBaselineFiles(monitor, files);
     const newFiles = files.filter((file) => !monitor.seen[file.key]);
-    enqueueNewFiles(monitor, newFiles);
+    const newFileCount = enqueueNewFiles(monitor, newFiles);
+    if (baselineCount) {
+      logEvent('info', baselineCount + ' vorhandene Datei(en) werden nach Google Drive importiert.', { monitor: monitor.label });
+    }
+    if (baselineCount || newFileCount) await saveState();
     if (previousError) logEvent('info', 'Ordnerprüfung wieder aktiv: ' + safeFileName(monitor.label), { monitor: monitor.label });
     monitor.lastError = null;
 
@@ -847,18 +861,11 @@ async function api(req, res, pathname) {
       seen: {},
     };
     const currentFiles = await scanSharePointFolder(monitor);
-    for (const file of currentFiles) {
-      monitor.seen[file.key] = {
-        name: file.name,
-        relativePath: file.relativePath || '',
-        status: 'baseline',
-        discoveredAt: monitor.startedAt,
-      };
-    }
+    const queuedFiles = enqueueNewFiles(monitor, currentFiles);
     monitor.lastSyncAt = new Date().toISOString();
     state.monitors.push(monitor);
     await saveState();
-    logEvent('info', 'Ordner wird überwacht: ' + label + '. Vorhandene Dateien werden übersprungen.', { monitor: label });
+    logEvent('info', 'Ordner wird überwacht: ' + label + '. ' + queuedFiles + ' vorhandene Datei(en) werden nach Google Drive importiert.', { monitor: label });
     return sendJson(res, 201, { monitor: publicMonitor(monitor), existingFiles: currentFiles.length });
   }
   const removeMonitor = apiPath.match(/^\/monitors\/([^/]+)$/);

@@ -12,9 +12,9 @@ SchulSync beobachtet einen Teams-Dateiordner über die SharePoint-Weboberfläche
 
 Der Teams-Quellordner muss eine SharePoint-Adresse unter *.sharepoint.com sein. Ein Freigabelink mit „Jeder mit dem Link“ ist nicht erforderlich; nutze die Ordneradresse, die Teams beim Öffnen in SharePoint zeigt. Als Drive-Ziel wird eine URL der Form https://drive.google.com/drive/folders/... erwartet.
 
-Beim Hinzufügen wird der aktuelle Dateiinhalt als Ausgangsbestand markiert und nicht kopiert. Danach prüft SchulSync ungefähr jede Minute auf neu auftauchende Dateien. PDF, Word, Excel, PowerPoint und OpenDocument werden unterstützt; Office-Dateien werden mit LibreOffice umgewandelt. Andere Dateitypen und Dateien über 40 MB werden im Protokoll als übersprungen bzw. Fehler angezeigt. Bereits in Drive gespeicherte PDFs bleiben erhalten, wenn eine Überwachung entfernt wird.
+Beim Hinzufügen werden alle bereits vorhandenen Dateien in die Importwarteschlange aufgenommen. Danach prüft SchulSync ungefähr jede Minute auf neue Dateien. Bei einem Update werden zuvor als Bestand markierte Dateien ebenfalls einmalig in die Warteschlange übernommen. Bereits in Drive gespeicherte PDFs mit demselben Namen werden übersprungen, damit sie nicht doppelt abgelegt werden. PDF, Word, Excel, PowerPoint und OpenDocument werden unterstützt; Office-Dateien werden mit LibreOffice umgewandelt. Andere Dateitypen und Dateien über 40 MB werden im Protokoll als übersprungen bzw. Fehler angezeigt. Bereits in Drive gespeicherte PDFs bleiben erhalten, wenn eine Überwachung entfernt wird.
 
-Der gewählte SharePoint-Ordner wird rekursiv einschließlich aller Unterordner durchsucht. Bei bestehenden Überwachungen werden vorhandene Dateien in Unterordnern beim ersten Scan nach dem Update als Bestand markiert und nicht nachträglich kopiert. Bei neu gefundenen Dateien wird der Unterordnerpfad dem PDF-Namen vorangestellt, damit gleichnamige Dateien unterscheidbar bleiben.
+Der gewählte SharePoint-Ordner wird rekursiv einschließlich aller Unterordner durchsucht. Vorhandene Dateien in Unterordnern werden ebenfalls importiert. Bei neu gefundenen Dateien wird der Unterordnerpfad dem PDF-Namen vorangestellt, damit gleichnamige Dateien unterscheidbar bleiben.
 
 ## Browserprofil, Datenschutz und Grenzen
 

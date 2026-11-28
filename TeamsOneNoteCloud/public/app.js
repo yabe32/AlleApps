@@ -196,7 +196,7 @@ $('monitor-form').addEventListener('submit', async (event) => {
     });
     $('monitor-form').reset();
     await refreshData();
-    showNotice('Ordner hinzugefügt. ' + result.existingFiles + ' vorhandene Datei(en) werden übersprungen.', 'success');
+    showNotice('Ordner hinzugefügt. ' + result.existingFiles + ' vorhandene Datei(en) werden nach Google Drive importiert; danach folgen neue Dateien automatisch.', 'success');
   } catch (error) {
     errorBox.textContent = error.message;
     errorBox.classList.remove('hidden');
