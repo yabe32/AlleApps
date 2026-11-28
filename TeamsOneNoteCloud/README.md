@@ -14,6 +14,8 @@ Der Teams-Quellordner muss eine SharePoint-Adresse unter *.sharepoint.com sein. 
 
 Beim Hinzufügen wird der aktuelle Dateiinhalt als Ausgangsbestand markiert und nicht kopiert. Danach prüft SchulSync ungefähr jede Minute auf neu auftauchende Dateien. PDF, Word, Excel, PowerPoint und OpenDocument werden unterstützt; Office-Dateien werden mit LibreOffice umgewandelt. Andere Dateitypen und Dateien über 40 MB werden im Protokoll als übersprungen bzw. Fehler angezeigt. Bereits in Drive gespeicherte PDFs bleiben erhalten, wenn eine Überwachung entfernt wird.
 
+Der gewählte SharePoint-Ordner wird rekursiv einschließlich aller Unterordner durchsucht. Bei bestehenden Überwachungen werden vorhandene Dateien in Unterordnern beim ersten Scan nach dem Update als Bestand markiert und nicht nachträglich kopiert. Bei neu gefundenen Dateien wird der Unterordnerpfad dem PDF-Namen vorangestellt, damit gleichnamige Dateien unterscheidbar bleiben.
+
 ## Browserprofil, Datenschutz und Grenzen
 
 Chromium verwendet ein separates Profil unter /config/schulsync-profile; dein vorhandenes Standardprofil bleibt liegen. Die Browser-Sitzung und ihre Cookies liegen dauerhaft im Browser-Konfigurationsvolume. Das SchulSync-Datenvolume enthält die Ordnerüberwachungen und das Protokoll. Die bisherige OAuth-Datei state.json wird nicht überschrieben; der neue Browsermodus verwendet browser-state.json. Alte OAuth-Überwachungen müssen einmalig als Ordnerverbindungen neu angelegt werden.

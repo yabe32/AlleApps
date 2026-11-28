@@ -289,15 +289,60 @@ function safeFileName(value) {
   return (clean || 'Datei').slice(0, 160);
 }
 
-function pdfFileName(monitor, sourceName) {
+function pdfFileName(monitor, sourceName, relativePath = '') {
   const stem = path.basename(sourceName).replace(/\.[^.]+$/, '') || 'Datei';
-  return (safeFileName(monitor.label) + ' - ' + safeFileName(stem) + '.pdf').slice(0, 220);
+  const folderParts = relativePath.split('/').filter(Boolean).map(safeFileName);
+  const filename = [safeFileName(monitor.label), ...folderParts, safeFileName(stem)].join(' - ');
+  return filename.slice(0, 216) + '.pdf';
 }
 
 function fingerprint(file) {
-  return crypto.createHash('sha256')
-    .update([file.name, file.modified || '', file.size || '', file.href || ''].join('\0'))
-    .digest('hex');
+  const parts = [file.name, file.modified || '', file.size || '', file.href || ''];
+  if (file.relativePath) parts.push(file.relativePath);
+  return crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
+}
+
+function sharePointFolderPath(value) {
+  const url = new URL(value);
+  let folderPath = url.searchParams.get('id') || url.searchParams.get('RootFolder') ||
+    url.pathname.replace(/\/Forms\/AllItems\.aspx$/i, '');
+  try {
+    folderPath = decodeURIComponent(folderPath);
+  } catch {}
+  if (/^https?:\/\//i.test(folderPath)) {
+    try { folderPath = new URL(folderPath).pathname; } catch {}
+  }
+  return folderPath
+    .replace(/^\/:f:\/r(?=\/)/i, '')
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/\/$/, '');
+}
+
+function sharePointFolderIdentity(value) {
+  const url = new URL(value);
+  return url.origin.toLowerCase() + '|' + sharePointFolderPath(value).toLowerCase();
+}
+
+function isSharePointFolderInside(candidate, root) {
+  const candidateUrl = new URL(candidate);
+  const rootUrl = new URL(root);
+  if (candidateUrl.hostname.toLowerCase() !== rootUrl.hostname.toLowerCase()) return false;
+  const candidatePath = sharePointFolderPath(candidate).toLowerCase();
+  const rootPath = sharePointFolderPath(root).toLowerCase();
+  return Boolean(rootPath && candidatePath && (
+    candidatePath === rootPath || candidatePath.startsWith(rootPath + '/')
+  ));
+}
+
+function relativeSharePointFolderPath(root, folder) {
+  const rootPath = sharePointFolderPath(root);
+  const folderPath = sharePointFolderPath(folder);
+  if (!rootPath || !folderPath || folderPath.toLowerCase() === rootPath.toLowerCase()) return '';
+  if (folderPath.toLowerCase().startsWith(rootPath.toLowerCase() + '/')) {
+    return folderPath.slice(rootPath.length + 1);
+  }
+  return '';
 }
 
 async function scanSharePointFolder(monitor) {
@@ -305,62 +350,143 @@ async function scanSharePointFolder(monitor) {
   const page = await connected.context.newPage();
   let keepOpen = false;
   try {
-    await page.goto(monitor.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
-    await page.locator('[role="row"]').first().waitFor({ timeout: 12_000 }).catch(() => {});
-    await page.waitForTimeout(1200);
+    const folders = [{ url: monitor.sourceUrl, relativePath: '' }];
+    const visitedFolders = new Set();
+    const foundFiles = new Map();
 
-    if (isMicrosoftLogin(page.url())) {
-      keepOpen = true;
-      throw new Error('Die Microsoft-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
-    }
+    for (let folderIndex = 0; folderIndex < folders.length; folderIndex += 1) {
+      const currentFolder = folders[folderIndex];
+      const folderKey = sharePointFolderIdentity(currentFolder.url);
+      if (visitedFolders.has(folderKey)) continue;
+      visitedFolders.add(folderKey);
 
-    const result = await page.evaluate(() => {
-      const filePattern = /\.[a-z0-9]{1,8}$/i;
-      const rows = Array.from(document.querySelectorAll('[role="row"], [data-automationid*="DetailsRow"]'));
-      const found = [];
-      for (const row of rows) {
-        const lines = String(row.innerText || '').split('\n').map((value) => value.trim()).filter(Boolean);
-        const name = lines.find((value) => filePattern.test(value));
-        if (!name) continue;
-        const anchor = Array.from(row.querySelectorAll('a[href]')).find((item) => item.innerText.trim() === name) ||
-          Array.from(row.querySelectorAll('a[href]')).find((item) => filePattern.test(item.innerText.trim()));
-        const href = anchor ? anchor.href : '';
-        const modified = lines.find((value) => /\b\d{1,2}[:.]\d{2}\b/.test(value) || /\b\d{1,2}\.\s*[A-Za-zÄÖÜäöü]+\s*\d{4}\b/.test(value)) || '';
-        const size = lines.find((value) => /^\d+(?:[,.]\d+)?\s*(?:KB|MB|GB|B)$/i.test(value)) || '';
-        found.push({ name, href, modified, size });
+      await page.goto(currentFolder.url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {});
+      await page.locator('[role="row"], [data-automationid*="DetailsRow"]').first().waitFor({ timeout: 12_000 }).catch(() => {});
+      await page.waitForTimeout(700);
+
+      if (isMicrosoftLogin(page.url())) {
+        keepOpen = true;
+        throw new Error('Die Microsoft-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Pruefung erneut.');
       }
-      if (!found.length) {
-        for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
-          const name = String(anchor.innerText || anchor.getAttribute('aria-label') || '').trim();
-          if (filePattern.test(name)) found.push({ name, href: anchor.href, modified: '', size: '' });
+
+      const listing = await page.evaluate(() => {
+        const filePattern = /\.[a-z0-9]{1,8}$/i;
+        const sizePattern = /^\d+(?:[,.]\d+)?\s*(?:KB|MB|GB|B)$/i;
+        const rowNodes = Array.from(document.querySelectorAll('[data-automationid*="DetailsRow"], [role="row"]'));
+        const rows = Array.from(new Set(rowNodes));
+        const files = [];
+        const folders = [];
+
+        for (const [rowIndex, row] of rows.entries()) {
+          if (row.querySelector('[role="columnheader"]')) continue;
+          const lines = String(row.innerText || '').split('\n').map((value) => value.trim()).filter(Boolean);
+          const iconMarkers = Array.from(row.querySelectorAll('[data-icon-name], [data-automationid], [alt]'))
+            .flatMap((element) => ['data-icon-name', 'data-automationid', 'alt']
+              .map((attribute) => element.getAttribute(attribute) || ''));
+          const accessibleLabels = Array.from(row.querySelectorAll('[aria-label], [title]'))
+            .flatMap((element) => ['aria-label', 'title'].map((attribute) => element.getAttribute(attribute) || ''));
+          const folderMarker = iconMarkers.some((value) => /folder|ordner/i.test(value)) ||
+            accessibleLabels.some((value) => /^(?:open\s+)?(?:folder|ordner)(?:\s+icon)?$/i.test(value.trim()));
+          const links = Array.from(row.querySelectorAll('a[href]'));
+          const fileName = lines.find((value) => filePattern.test(value));
+
+          if (fileName && !folderMarker) {
+            const anchor = links.find((item) => item.innerText.trim() === fileName) ||
+              links.find((item) => filePattern.test(item.innerText.trim()));
+            const modified = lines.find((value) => /\b\d{1,2}[:.]\d{2}\b/.test(value) || /\b\d{1,2}\.\s*[A-Za-z\u00c4\u00d6\u00dc\u00e4\u00f6\u00fc]+\s*\d{4}\b/.test(value)) || '';
+            const size = lines.find((value) => sizePattern.test(value)) || '';
+            files.push({ name: fileName, href: anchor ? anchor.href : '', modified, size });
+            continue;
+          }
+
+          const isFolderHref = (item) => /(?:\/:f:\/r\/|[?&](?:id|RootFolder)=)/i.test(item.getAttribute('href') || '');
+          const folderLink = links.find((item) => isFolderHref(item)) || null;
+          const labelLink = folderLink || links.find((item) => {
+            const label = String(item.innerText || item.getAttribute('aria-label') || '').trim();
+            return label && !filePattern.test(label);
+          });
+          if (!folderMarker && !folderLink) continue;
+
+          const plainFolderName = lines.find((value) => !filePattern.test(value) && !sizePattern.test(value) &&
+            !/\b\d{1,2}[:.]\d{2}\b/.test(value) && !/^(?:name|modified|modified by|geändert|geändert von)$/i.test(value));
+          const folderName = String(folderLink?.innerText || folderLink?.getAttribute('aria-label') || '').trim() ||
+            plainFolderName || String(labelLink?.innerText || labelLink?.getAttribute('aria-label') || '').trim() || '';
+          if (folderName) folders.push({ name: folderName, href: folderLink?.href || '', rowIndex });
         }
-      }
-      const seen = new Set();
-      return {
-        files: found.filter((file) => {
-          const key = [file.name, file.href, file.modified, file.size].join('\0');
-          if (seen.has(key)) return false;
-          seen.add(key);
-          return true;
-        }),
-        title: document.title || '',
-        text: (document.body?.innerText || '').slice(0, 5000),
-        hasFolderList: Boolean(document.querySelector('[role="grid"], [role="treegrid"], [data-automationid*="DetailsList"], [data-automationid*="DetailsRow"]')),
-      };
-    });
 
-    if (result.files.length === 0 && !result.hasFolderList && !/folder is empty|ordner ist leer|no items|keine dateien|keine elemente/i.test(result.text)) {
-      throw new Error('Die SharePoint-Dateiliste konnte nicht erkannt werden. Öffne den Teams-Dateiordner in SharePoint und kopiere die URL dieses Ordners.');
+        if (!files.length) {
+          for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
+            const name = String(anchor.innerText || anchor.getAttribute('aria-label') || '').trim();
+            if (filePattern.test(name)) files.push({ name, href: anchor.href, modified: '', size: '' });
+          }
+        }
+
+        const uniqueFiles = new Map();
+        for (const file of files) uniqueFiles.set([file.name, file.href, file.modified, file.size].join('\0'), file);
+        const uniqueFolders = new Map();
+        for (const folder of folders) uniqueFolders.set([folder.name, folder.href].join('\0'), folder);
+        return {
+          files: Array.from(uniqueFiles.values()),
+          folders: Array.from(uniqueFolders.values()),
+          text: (document.body?.innerText || '').slice(0, 5000),
+          hasFolderList: Boolean(document.querySelector('[role="grid"], [role="treegrid"], [data-automationid*="DetailsList"], [data-automationid*="DetailsRow"]')),
+        };
+      });
+
+      if (listing.files.length === 0 && listing.folders.length === 0 && !listing.hasFolderList &&
+          !/folder is empty|ordner ist leer|no items|keine dateien|keine elemente/i.test(listing.text)) {
+        throw new Error('Die SharePoint-Dateiliste konnte nicht erkannt werden. Oeffne den Teams-Dateiordner in SharePoint und kopiere die URL dieses Ordners.');
+      }
+
+      const actualFolderUrl = page.url();
+      const relativePath = currentFolder.relativePath || relativeSharePointFolderPath(monitor.sourceUrl, actualFolderUrl);
+      for (const file of listing.files) {
+        const result = {
+          name: file.name,
+          modified: file.modified,
+          size: file.size,
+          href: file.href,
+          folderUrl: actualFolderUrl,
+          relativePath,
+        };
+        result.key = fingerprint(result);
+        foundFiles.set(result.key, result);
+      }
+
+      for (const child of listing.folders) {
+        let childUrl = '';
+        if (child.href) {
+          try {
+            const candidate = new URL(child.href, actualFolderUrl);
+            if (candidate.protocol === 'https:' && isSharePointFolderInside(candidate.toString(), monitor.sourceUrl) &&
+                sharePointFolderIdentity(candidate.toString()) !== folderKey) {
+              childUrl = candidate.toString();
+            }
+          } catch {}
+        } else {
+          const parentUrl = page.url();
+          const row = page.locator('[data-automationid*="DetailsRow"], [role="row"]').nth(child.rowIndex);
+          await row.dblclick({ timeout: 5_000 }).catch(() => {});
+          await page.waitForURL((url) => url.toString() !== parentUrl, { timeout: 6_000 }).catch(() => {});
+          const candidate = page.url();
+          if (candidate !== parentUrl && isSharePointFolderInside(candidate, monitor.sourceUrl) &&
+              sharePointFolderIdentity(candidate) !== folderKey) {
+            childUrl = candidate;
+          }
+          if (candidate !== parentUrl) {
+            await page.goto(parentUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+            await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {});
+          }
+        }
+
+        if (!childUrl || visitedFolders.has(sharePointFolderIdentity(childUrl))) continue;
+        const childRelativePath = [relativePath, child.name].filter(Boolean).join('/');
+        folders.push({ url: childUrl, relativePath: childRelativePath });
+      }
     }
 
-    return result.files.map((file) => ({
-      name: file.name,
-      modified: file.modified,
-      size: file.size,
-      href: file.href,
-      key: fingerprint(file),
-    }));
+    return Array.from(foundFiles.values());
   } catch (error) {
     if (isMicrosoftLogin(page.url())) keepOpen = true;
     throw error;
@@ -403,7 +529,7 @@ async function downloadSharePointFile(monitor, item) {
   const connected = await getBrowser();
   const page = await connected.context.newPage();
   try {
-    await page.goto(monitor.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+    await page.goto(item.folderUrl || monitor.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
     await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
     if (isMicrosoftLogin(page.url())) {
       throw new Error('Die Microsoft-Anmeldung ist abgelaufen. Melde dich im Chromium-Browser erneut an.');
@@ -493,7 +619,7 @@ async function convertToPdf(filename, sourcePath) {
   }
 }
 
-async function uploadPdfToDrive(monitor, filename, pdfPath) {
+async function uploadPdfToDrive(monitor, filename, pdfPath, relativePath = '') {
   const connected = await getBrowser();
   const page = await connected.context.newPage();
   try {
@@ -502,7 +628,7 @@ async function uploadPdfToDrive(monitor, filename, pdfPath) {
     if (isGoogleLogin(page.url())) {
       throw new Error('Die Google-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
     }
-    const newName = pdfFileName(monitor, filename);
+    const newName = pdfFileName(monitor, filename, relativePath);
     if (await page.getByText(newName, { exact: true }).count()) {
       return { duplicate: true, name: newName };
     }
@@ -534,7 +660,7 @@ async function processQueuedFile(monitor, item) {
   try {
     sourcePath = await downloadSharePointFile(monitor, item);
     converted = await convertToPdf(item.name, sourcePath);
-    const result = await uploadPdfToDrive(monitor, item.name, converted.path);
+    const result = await uploadPdfToDrive(monitor, item.name, converted.path, item.relativePath || '');
     item.status = result.duplicate ? 'already-present' : 'uploaded';
     item.completedAt = new Date().toISOString();
     logEvent('info', result.duplicate
@@ -557,6 +683,8 @@ function enqueueNewFiles(monitor, files) {
       name: file.name,
       modified: file.modified,
       size: file.size,
+      folderUrl: file.folderUrl,
+      relativePath: file.relativePath || '',
       attempts: 0,
       retryAt: null,
     });
@@ -570,6 +698,19 @@ async function syncMonitor(monitor) {
     monitor.lastSyncAt = new Date().toISOString();
     monitor.seen ||= {};
     monitor.pending ||= [];
+    if (!monitor.recursiveBaselineInitialized) {
+      for (const file of files) {
+        if (!file.relativePath || monitor.seen[file.key]) continue;
+        monitor.seen[file.key] = {
+          name: file.name,
+          relativePath: file.relativePath,
+          status: 'baseline',
+          discoveredAt: monitor.startedAt,
+        };
+      }
+      monitor.recursiveBaselineInitialized = true;
+      logEvent('info', 'Unterordner wurden ergänzt; vorhandene Dateien darin werden als Bestand übernommen.', { monitor: monitor.label });
+    }
     const newFiles = files.filter((file) => !monitor.seen[file.key]);
     enqueueNewFiles(monitor, newFiles);
     if (previousError) logEvent('info', 'Ordnerprüfung wieder aktiv: ' + safeFileName(monitor.label), { monitor: monitor.label });
@@ -700,12 +841,18 @@ async function api(req, res, pathname) {
       sourceUrl,
       driveUrl,
       startedAt: new Date().toISOString(),
+      recursiveBaselineInitialized: true,
       pending: [],
       seen: {},
     };
     const currentFiles = await scanSharePointFolder(monitor);
     for (const file of currentFiles) {
-      monitor.seen[file.key] = { name: file.name, status: 'baseline', discoveredAt: monitor.startedAt };
+      monitor.seen[file.key] = {
+        name: file.name,
+        relativePath: file.relativePath || '',
+        status: 'baseline',
+        discoveredAt: monitor.startedAt,
+      };
     }
     monitor.lastSyncAt = new Date().toISOString();
     state.monitors.push(monitor);
