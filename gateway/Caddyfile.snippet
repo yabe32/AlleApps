@@ -6,6 +6,13 @@ webgbt.duckdns.org {
 		file_server
 	}
 
+	@schulsync_root path /schulsync
+	redir @schulsync_root /schulsync/ 308
+
+	handle /schulsync/* {
+		reverse_proxy 127.0.0.1:3103
+	}
+
 	handle {
 		reverse_proxy 127.0.0.1:3101
 	}

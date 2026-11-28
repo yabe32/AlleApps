@@ -27,6 +27,29 @@ services:
     pids_limit: 256
     mem_limit: 2g
 
+  schulsync:
+    build:
+      context: ./TeamsOneNoteCloud
+    restart: unless-stopped
+    init: true
+    env_file:
+      - /root/schulsync/.env
+    environment:
+      PUBLIC_BASE_URL: https://webgbt.duckdns.org/schulsync
+      BASE_PATH: /schulsync
+      MAX_FILE_MB: '40'
+    ports:
+      - '127.0.0.1:3103:3003'
+    volumes:
+      - schulsync_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 96
+    mem_limit: 768m
+
   velox:
     build:
       context: ./Velox_gitpulled
@@ -67,3 +90,5 @@ volumes:
   privatraum_data:
     external: true
     name: privatraum_app_data
+  schulsync_data:
+    name: schule_schulsync_data
