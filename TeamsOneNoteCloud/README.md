@@ -18,7 +18,7 @@ Beim Hinzufügen wird der aktuelle Dateiinhalt als Ausgangsbestand markiert und 
 
 Chromium verwendet ein separates Profil unter /config/schulsync-profile; dein vorhandenes Standardprofil bleibt liegen. Die Browser-Sitzung und ihre Cookies liegen dauerhaft im Browser-Konfigurationsvolume. Das SchulSync-Datenvolume enthält die Ordnerüberwachungen und das Protokoll. Die bisherige OAuth-Datei state.json wird nicht überschrieben; der neue Browsermodus verwendet browser-state.json. Alte OAuth-Überwachungen müssen einmalig als Ordnerverbindungen neu angelegt werden.
 
-Der Browser-Remotezugang wird weiterhin durch den bestehenden Caddy-Block unter https://browseer.duckdns.org geschützt. Der interne CDP-Port wird nicht auf dem Host veröffentlicht und ist nur zwischen SchulSync und Chromium in einem isolierten Docker-Netz erreichbar. Das Downloadvolume ist ebenfalls nur an diese Container angeschlossen.
+Der Browser-Remotezugang wird weiterhin durch den bestehenden Caddy-Block unter https://browseer.duckdns.org geschützt. Der interne CDP-Port wird nicht auf dem Host veröffentlicht und ist nur zwischen SchulSync und Chromium in einem isolierten Docker-Netz erreichbar. Das Downloadvolume ist ebenfalls nur an diese Container angeschlossen. Caddy erreicht SchulSync über einen separaten socat-Port-Proxy auf 127.0.0.1:3103; nur dieser Proxy veröffentlicht einen Host-Port, während SchulSync selbst in internen Docker-Netzen bleibt.
 
 Die Teams-/Google-Webseiten können ihre Oberfläche ändern. Wenn SchulSync eine Datei- oder Upload-Schaltfläche nicht mehr erkennt, kann die Übertragung pausieren, bis die Automatisierung angepasst wird. Eine abgelaufene Sitzung oder MFA muss im Browser manuell erneuert werden. SchulSync umgeht keine Freigabe- oder Conditional-Access-Regeln. Prüfe vor dem Kopieren von Schuldateien in ein privates Drive die Vorgaben deiner Schule. OneNote-Seiten werden nicht synchronisiert.
 
@@ -31,9 +31,9 @@ Die Dienste starten über das zentrale Compose-Projekt in /opt/schule-apps. Nach
     cd /opt/schule-apps
     git pull --ff-only
     docker compose --env-file /root/privatraum/.env config --quiet
-    docker compose --env-file /root/privatraum/.env up -d --build schulsync browser browser-cdp-bridge
-    docker compose --env-file /root/privatraum/.env ps schulsync browser browser-cdp-bridge
-    docker compose --env-file /root/privatraum/.env logs --tail=80 schulsync browser browser-cdp-bridge
+    docker compose --env-file /root/privatraum/.env up -d --build schulsync browser browser-cdp-bridge schulsync-port-proxy
+    docker compose --env-file /root/privatraum/.env ps schulsync schulsync-port-proxy browser browser-cdp-bridge
+    docker compose --env-file /root/privatraum/.env logs --tail=80 schulsync schulsync-port-proxy browser browser-cdp-bridge
 
 Compose startet dabei auch den einmaligen Volume-Rechte-Dienst für schule_schulsync_downloads. Chromium muss mit PUID=1000 und PGID=1000 laufen, damit beide Container das gemeinsame Downloadvolume lesen und schreiben können. Wenn die Browser-UID/GID angepasst wurde, muss auch der Rechte-Dienst entsprechend angepasst werden.
 

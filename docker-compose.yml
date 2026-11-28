@@ -41,13 +41,12 @@ services:
       DOWNLOAD_DIR: /schulsync-downloads
       BASE_PATH: /schulsync
       MAX_FILE_MB: '40'
-    ports:
-      - '127.0.0.1:3103:3003'
     volumes:
       - schulsync_data:/data
       - schulsync_downloads:/schulsync-downloads
     networks:
       - schulsync_cdp
+      - schulsync_http
     depends_on:
       schulsync-downloads-init:
         condition: service_completed_successfully
@@ -60,6 +59,20 @@ services:
     security_opt: [no-new-privileges:true]
     pids_limit: 96
     mem_limit: 768m
+
+  schulsync-port-proxy:
+    image: alpine/socat:1.8.1.3
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:3103:3103'
+    networks:
+      schulsync_http: {}
+      schulsync_publish:
+        ipv4_address: 10.254.255.2
+    depends_on:
+      schulsync:
+        condition: service_healthy
+    command: ["TCP-LISTEN:3103,fork,reuseaddr,bind=10.254.255.2", "TCP:schulsync:3003"]
 
   velox:
     build:
@@ -138,3 +151,9 @@ networks:
     ipam:
       config:
         - subnet: 10.254.254.0/29
+  schulsync_http:
+    internal: true
+  schulsync_publish:
+    ipam:
+      config:
+        - subnet: 10.254.255.0/29
