@@ -67,12 +67,11 @@ services:
       - '127.0.0.1:3103:3103'
     networks:
       schulsync_http: {}
-      schulsync_publish:
-        ipv4_address: 10.254.255.2
+      schulsync_publish: {}
     depends_on:
       schulsync:
         condition: service_healthy
-    command: ["TCP-LISTEN:3103,fork,reuseaddr,bind=10.254.255.2", "TCP:schulsync:3003"]
+    command: ["TCP-LISTEN:3103,fork,reuseaddr", "TCP:schulsync:3003"]
 
   velox:
     build:
@@ -154,6 +153,4 @@ networks:
   schulsync_http:
     internal: true
   schulsync_publish:
-    ipam:
-      config:
-        - subnet: 10.254.255.0/29
+    driver: bridge
