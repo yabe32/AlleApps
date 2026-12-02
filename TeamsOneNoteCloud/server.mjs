@@ -797,7 +797,7 @@ async function uploadPdfToDrive(monitor, filename, pdfPath, relativePath = '') {
     const newButton = page.getByRole('button', { name: /^(?:\+ ?)?(?:new|neu|create new|neu erstellen)$/i }).first();
     await newButton.waitFor({ state: 'visible', timeout: 20_000 });
     await newButton.click();
-    const uploadAction = page.getByRole('menuitem', { name: /file upload|datei hochladen/i }).first();
+    const uploadAction = page.getByRole('menuitem', { name: /file upload|datei(?:en)? hochladen/i }).first();
     await uploadAction.waitFor({ state: 'visible', timeout: 10_000 });
     const [chooser] = await Promise.all([
       page.waitForEvent('filechooser', { timeout: 15_000 }),
