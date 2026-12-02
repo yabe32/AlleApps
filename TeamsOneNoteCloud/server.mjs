@@ -6,6 +6,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
+import { createTaskcardApp } from '../Taskcard/app.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const HOST = process.env.HOST || '0.0.0.0';
@@ -13,6 +14,7 @@ const PORT = Number(process.env.PORT || 3003);
 const DATA_DIR = process.env.DATA_DIR || '/data';
 const DOWNLOAD_DIR = process.env.DOWNLOAD_DIR || '/schulsync-downloads';
 const BASE_PATH = normalizeBasePath(process.env.BASE_PATH || '/schulsync');
+const TASKCARD_BASE_PATH = '/taskcard';
 const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://webgbt.duckdns.org/schulsync').replace(/\/$/, '');
 const BROWSER_REMOTE_URL = (process.env.BROWSER_REMOTE_URL || 'https://browseer.duckdns.org').replace(/\/$/, '');
 const BROWSER_CDP_ENDPOINT = process.env.BROWSER_CDP_ENDPOINT || 'http://browser:9223';
@@ -30,6 +32,16 @@ let stateWriteQueue = Promise.resolve();
 let browser;
 let browserContext;
 let downloadBehaviorReady = false;
+let interactivePage;
+let workerPage;
+let pagePoolContext;
+let pagePoolQueue = Promise.resolve();
+let browserPageQueue = Promise.resolve();
+let preferredInteractiveTarget = 'teams';
+let preferredInteractiveUrl = 'https://teams.microsoft.com/v2/';
+let drivePageLocation = null;
+let interactivePageNeedsAttention = false;
+let taskcardApp;
 
 function normalizeBasePath(value) {
   const clean = '/' + String(value || '').split('/').filter(Boolean).join('/');
@@ -259,9 +271,66 @@ async function configureDownloadBehavior(currentBrowser) {
   downloadBehaviorReady = true;
 }
 
+function pageHost(page) {
+  try { return new URL(page.url()).hostname.toLowerCase(); } catch { return ''; }
+}
+
+async function applyBrowserPagePool(context) {
+  let pages = context.pages().filter((page) => !page.isClosed());
+  const hasManagedPages = pagePoolContext === context && pages.includes(interactivePage) && pages.includes(workerPage);
+  if (hasManagedPages) {
+    for (const page of pages) {
+      if (page !== interactivePage && page !== workerPage) await page.close().catch(() => {});
+    }
+    return;
+  }
+
+  const teamsPage = pages.find((page) => pageHost(page) === 'teams.microsoft.com' || pageHost(page).endsWith('.teams.microsoft.com'));
+  const sharePointPage = pages.find((page) => pageHost(page).endsWith('.sharepoint.com'));
+  const drivePage = pages.find((page) => ['drive.google.com', 'accounts.google.com'].includes(pageHost(page)));
+  const taskcardsPage = pages.find((page) => pageHost(page) === 'taskcards.de' || pageHost(page).endsWith('.taskcards.de'));
+  let nextInteractive = teamsPage || drivePage || taskcardsPage || pages.find((page) => page !== sharePointPage) || null;
+  let nextWorker = sharePointPage && sharePointPage !== nextInteractive
+    ? sharePointPage
+    : pages.find((page) => page !== nextInteractive) || null;
+
+  if (!nextInteractive) nextInteractive = await context.newPage();
+  if (!nextWorker || nextWorker === nextInteractive) nextWorker = await context.newPage();
+
+  pages = context.pages().filter((page) => !page.isClosed());
+  for (const page of pages) {
+    if (page !== nextInteractive && page !== nextWorker) await page.close().catch(() => {});
+  }
+  interactivePage = nextInteractive;
+  workerPage = nextWorker;
+  pagePoolContext = context;
+  drivePageLocation = null;
+  interactivePageNeedsAttention = false;
+  preferredInteractiveTarget = teamsPage === nextInteractive ? 'teams' : drivePage === nextInteractive ? 'drive' : taskcardsPage === nextInteractive ? 'taskcards' : 'teams';
+  preferredInteractiveUrl = nextInteractive.url() || (preferredInteractiveTarget === 'taskcards' ? 'https://www.taskcards.de/' : 'https://teams.microsoft.com/v2/');
+}
+
+function ensureBrowserPagePool(context) {
+  const task = pagePoolQueue.catch(() => {}).then(() => applyBrowserPagePool(context));
+  pagePoolQueue = task.then(() => undefined, () => undefined);
+  return task;
+}
+
+function withBrowserPage(slot, operation) {
+  const task = browserPageQueue.catch(() => {}).then(async () => {
+    const connected = await getBrowser();
+    const page = slot === 'interactive' ? interactivePage : workerPage;
+    if (!page || page.isClosed()) throw new Error('Das wiederverwendbare Chromium-Fenster ist nicht verfügbar.');
+    return operation(page, connected);
+  });
+  browserPageQueue = task.then(() => undefined, () => undefined);
+  return task;
+}
+
 async function getBrowser() {
   if (browser?.isConnected() && browserContext) {
     await configureDownloadBehavior(browser);
+    await ensureBrowserPagePool(browserContext);
     return { browser, context: browserContext };
   }
   const endpoint = BROWSER_CDP_ENDPOINT.replace(/\/+$/, '');
@@ -286,22 +355,50 @@ async function getBrowser() {
     browser = null;
     browserContext = null;
     downloadBehaviorReady = false;
+    interactivePage = null;
+    workerPage = null;
+    pagePoolContext = null;
+    drivePageLocation = null;
+    interactivePageNeedsAttention = false;
+    preferredInteractiveTarget = 'teams';
+    preferredInteractiveUrl = 'https://teams.microsoft.com/v2/';
   });
   await configureDownloadBehavior(browser);
+  await ensureBrowserPagePool(browserContext);
+  const managedContext = browserContext;
+  managedContext.on('page', () => {
+    if (pagePoolContext === managedContext) {
+      void ensureBrowserPagePool(managedContext).catch((error) => console.error('Chromium-Tabbegrenzung fehlgeschlagen:', error.message));
+    }
+  });
 
   return { browser, context: browserContext };
 }
 
-async function openBrowserPage(target) {
+async function openBrowserPage(target, destinationOverride = '') {
   const destinations = {
     teams: 'https://teams.microsoft.com/v2/',
     drive: 'https://drive.google.com/drive/my-drive',
+    taskcards: 'https://www.taskcards.de/',
   };
   if (!Object.hasOwn(destinations, target)) throw Object.assign(new Error('Unbekanntes Browser-Ziel.'), { statusCode: 400 });
-  const connected = await getBrowser();
-  const page = await connected.context.newPage();
-  await page.goto(destinations[target], { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
-  return { opened: true, target };
+  if (destinationOverride) {
+    let url;
+    try { url = new URL(destinationOverride); }
+    catch { throw Object.assign(new Error('Der TaskCard-Link ist ungültig.'), { statusCode: 400 }); }
+    if (target !== 'taskcards' || url.protocol !== 'https:' || !(url.hostname === 'taskcards.de' || url.hostname.endsWith('.taskcards.de'))) {
+      throw Object.assign(new Error('Dieses Browser-Ziel ist nicht erlaubt.'), { statusCode: 400 });
+    }
+    destinations[target] = url.toString();
+  }
+  return withBrowserPage('interactive', async (page) => {
+    await page.goto(destinations[target], { waitUntil: 'domcontentloaded', timeout: 45_000 }).catch(() => {});
+    preferredInteractiveTarget = target;
+    preferredInteractiveUrl = destinations[target];
+    drivePageLocation = null;
+    interactivePageNeedsAttention = false;
+    return { opened: true, target };
+  });
 }
 
 function isMicrosoftLogin(pageUrl) {
@@ -327,10 +424,9 @@ function safeFileName(value) {
   return (clean || 'Datei').slice(0, 160);
 }
 
-function pdfFileName(monitor, sourceName) {
+function pdfFileName(sourceName) {
   const stem = path.basename(sourceName).replace(/\.[^.]+$/, '') || 'Datei';
-  const filename = [safeFileName(monitor.label), safeFileName(stem)].join(' - ');
-  return filename.slice(0, 216) + '.pdf';
+  return safeFileName(stem).slice(0, 156) + '.pdf';
 }
 
 function fingerprint(file) {
@@ -383,10 +479,8 @@ function relativeSharePointFolderPath(root, folder) {
 }
 
 async function scanSharePointFolder(monitor) {
-  const connected = await getBrowser();
-  const page = await connected.context.newPage();
-  let keepOpen = false;
-  try {
+  return withBrowserPage('worker', async (page) => {
+    try {
     const folders = [{ url: monitor.sourceUrl, relativePath: '' }];
     const visitedFolders = new Set();
     const foundFiles = new Map();
@@ -403,7 +497,6 @@ async function scanSharePointFolder(monitor) {
       await page.waitForTimeout(700);
 
       if (isMicrosoftLogin(page.url())) {
-        keepOpen = true;
         throw new Error('Die Microsoft-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Pruefung erneut.');
       }
 
@@ -523,13 +616,11 @@ async function scanSharePointFolder(monitor) {
       }
     }
 
-    return Array.from(foundFiles.values());
-  } catch (error) {
-    if (isMicrosoftLogin(page.url())) keepOpen = true;
-    throw error;
-  } finally {
-    if (!keepOpen) await page.close().catch(() => {});
-  }
+      return Array.from(foundFiles.values());
+    } catch (error) {
+      throw error;
+    }
+  });
 }
 
 function downloadNameKey(value) {
@@ -549,7 +640,9 @@ function waitForCdpDownload(session, expectedFilename, signal) {
       callback(value);
     };
     const onBegin = (event) => {
-      if (!guid && downloadNameKey(event.suggestedFilename) === expected) guid = event.guid;
+      const suggested = downloadNameKey(event.suggestedFilename);
+      const genericSharePointName = /^sharepoint(?: \(\d+\))?(?:\.[a-z0-9]{1,8})?$/i.test(suggested);
+      if (!guid && (suggested === expected || genericSharePointName)) guid = event.guid;
     };
     const onProgress = (event) => {
       if (!guid || event.guid !== guid) return;
@@ -583,66 +676,72 @@ async function waitForDownloadedFile(download) {
 }
 
 async function downloadSharePointFile(monitor, item) {
-  const connected = await getBrowser();
-  const page = await connected.context.newPage();
-  let downloadSession;
-  try {
-    await page.goto(item.folderUrl || monitor.sourceUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
-    if (isMicrosoftLogin(page.url())) {
-      throw new Error('Die Microsoft-Anmeldung ist abgelaufen. Melde dich im Chromium-Browser erneut an.');
-    }
-    const row = page.getByRole('row').filter({ hasText: item.name }).first();
-    await row.waitFor({ state: 'visible', timeout: 20_000 });
-    await row.hover();
-    const menuButton = row.locator('button[aria-label*="more options" i], button[aria-label*="weitere optionen" i], button[aria-label*="weitere aktionen" i]').first();
-    if (await menuButton.count()) {
-      await menuButton.click();
-    } else {
-      await row.press('Shift+F10').catch(() => {});
-    }
-    const downloadAction = page.getByRole('menuitem', { name: /download|herunterladen/i }).first();
-    await downloadAction.waitFor({ state: 'visible', timeout: 10_000 });
-    downloadSession = await connected.browser.newBrowserCDPSession();
-    await downloadSession.send('Browser.setDownloadBehavior', {
-      behavior: 'allowAndName',
-      downloadPath: DOWNLOAD_DIR,
-      eventsEnabled: true,
-    });
-    const downloadAbort = new AbortController();
-    const cdpDownloadPromise = waitForCdpDownload(downloadSession, item.name, downloadAbort.signal);
-    let download;
+  return withBrowserPage('worker', async (page, connected) => {
+    let downloadSession;
+    let downloadTempPath;
+    let stagingDir;
     let cdpDownload;
+    let movedSuccessfully = false;
     try {
-      [download, cdpDownload] = await Promise.all([
-        page.waitForEvent('download', { timeout: 90_000 }),
-        cdpDownloadPromise,
-        downloadAction.click(),
-      ]);
-    } catch (error) {
-      downloadAbort.abort(error);
-      throw error;
+      const sourceFolderUrl = item.folderUrl || monitor.sourceUrl;
+      if (page.url() !== sourceFolderUrl) {
+        await page.goto(sourceFolderUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      }
+      await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
+      if (isMicrosoftLogin(page.url())) {
+        throw new Error('Die Microsoft-Anmeldung ist abgelaufen. Melde dich im Chromium-Browser erneut an.');
+      }
+      const row = page.getByRole('row').filter({ hasText: item.name }).first();
+      await row.waitFor({ state: 'visible', timeout: 20_000 });
+      await row.hover();
+      const menuButton = row.locator('button[aria-label*="more options" i], button[aria-label*="weitere optionen" i], button[aria-label*="weitere aktionen" i]').first();
+      if (await menuButton.count()) {
+        await menuButton.click();
+      } else {
+        await row.press('Shift+F10').catch(() => {});
+      }
+      const downloadAction = page.getByRole('menuitem', { name: /download|herunterladen/i }).first();
+      await downloadAction.waitFor({ state: 'visible', timeout: 10_000 });
+      downloadSession = await connected.browser.newBrowserCDPSession();
+      await downloadSession.send('Browser.setDownloadBehavior', {
+        behavior: 'allowAndName',
+        downloadPath: DOWNLOAD_DIR,
+        eventsEnabled: true,
+      });
+      const downloadAbort = new AbortController();
+      const cdpDownloadPromise = waitForCdpDownload(downloadSession, item.name, downloadAbort.signal);
+      let download;
+      try {
+        [download, cdpDownload] = await Promise.all([
+          page.waitForEvent('download', { timeout: 90_000 }),
+          cdpDownloadPromise,
+          downloadAction.click(),
+        ]);
+      } catch (error) {
+        downloadAbort.abort(error);
+        throw error;
+      }
+      const failure = await download.failure();
+      if (failure) throw new Error('SharePoint-Download fehlgeschlagen: ' + failure);
+      downloadTempPath = await waitForDownloadedFile(cdpDownload);
+      stagingDir = await fs.mkdtemp(path.join(DOWNLOAD_DIR, 'schulsync-source-'));
+      const filePath = path.join(stagingDir, safeFileName(item.name));
+      await fs.rename(downloadTempPath, filePath);
+      downloadTempPath = null;
+      const stat = await fs.stat(filePath);
+      if (!stat.size) throw new Error('Der SharePoint-Download ist leer.');
+      if (stat.size > MAX_FILE_BYTES) {
+        throw new Error('Datei überschreitet das Limit von ' + Math.round(MAX_FILE_BYTES / 1024 / 1024) + ' MB.');
+      }
+      movedSuccessfully = true;
+      return filePath;
+    } finally {
+      await downloadSession?.detach().catch(() => {});
+      if (downloadTempPath) await fs.rm(downloadTempPath, { force: true }).catch(() => {});
+      if (!movedSuccessfully && stagingDir) await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+      if (!movedSuccessfully && cdpDownload) await fs.rm(path.join(DOWNLOAD_DIR, cdpDownload.guid), { force: true }).catch(() => {});
     }
-    const failure = await download.failure();
-    if (failure) throw new Error('SharePoint-Download fehlgeschlagen: ' + failure);
-    const extension = path.extname(download.suggestedFilename()).toLowerCase().replace(/[^.a-z0-9]/g, '') || '.bin';
-    const filePath = path.join(DOWNLOAD_DIR, 'schulsync-source-' + crypto.randomUUID() + extension);
-    const downloadedPath = await waitForDownloadedFile(cdpDownload);
-    await fs.rename(downloadedPath, filePath);
-    const stat = await fs.stat(filePath);
-    if (!stat.size) {
-      await fs.rm(filePath, { force: true });
-      throw new Error('Der SharePoint-Download ist leer.');
-    }
-    if (stat.size > MAX_FILE_BYTES) {
-      await fs.rm(filePath, { force: true });
-      throw new Error('Datei überschreitet das Limit von ' + Math.round(MAX_FILE_BYTES / 1024 / 1024) + ' MB.');
-    }
-    return filePath;
-  } finally {
-    await downloadSession?.detach().catch(() => {});
-    await page.close().catch(() => {});
-  }
+  });
 }
 
 async function convertToPdf(filename, sourcePath) {
@@ -654,8 +753,9 @@ async function convertToPdf(filename, sourcePath) {
 
   const temporaryDir = await fs.mkdtemp(path.join(os.tmpdir(), 'schulsync-'));
   const input = path.join(temporaryDir, 'source' + extension);
-  await fs.copyFile(sourcePath, input);
+  let uploadPath;
   try {
+    await fs.copyFile(sourcePath, input);
     await new Promise((resolve, reject) => {
       const profile = 'file://' + path.join(temporaryDir, 'lo-profile');
       const child = spawn('libreoffice', ['--headless', '-env:UserInstallation=' + profile, '--convert-to', 'pdf', '--outdir', temporaryDir, input], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -685,7 +785,7 @@ async function convertToPdf(filename, sourcePath) {
     const convertedPath = path.join(temporaryDir, 'source.pdf');
     const stat = await fs.stat(convertedPath);
     if (stat.size > MAX_FILE_BYTES) throw new Error('Das erzeugte PDF überschreitet das Limit von ' + Math.round(MAX_FILE_BYTES / 1024 / 1024) + ' MB.');
-    const uploadPath = path.join(DOWNLOAD_DIR, 'schulsync-upload-' + crypto.randomUUID() + '.pdf');
+    uploadPath = path.join(DOWNLOAD_DIR, 'schulsync-upload-' + crypto.randomUUID() + '.pdf');
     await fs.copyFile(convertedPath, uploadPath);
     return {
       path: uploadPath,
@@ -696,6 +796,7 @@ async function convertToPdf(filename, sourcePath) {
     };
   } catch (error) {
     await fs.rm(temporaryDir, { recursive: true, force: true }).catch(() => {});
+    if (uploadPath) await fs.rm(uploadPath, { force: true }).catch(() => {});
     throw error;
   }
 }
@@ -779,38 +880,59 @@ async function ensureDrivePath(page, relativePath, monitor) {
   }
 }
 
+async function uploadFileToDrive(monitor, filename, filePath, relativePath = '') {
+  return withBrowserPage('interactive', async (page) => {
+    let uploadTempDir;
+    try {
+      const folderParts = String(relativePath || '').split('/').filter(Boolean).map(safeFileName);
+      const locationKey = JSON.stringify([monitor.driveUrl, folderParts]);
+      const alreadyAtDestination = drivePageLocation?.key === locationKey && page.url() === drivePageLocation.url;
+      if (!alreadyAtDestination) {
+        await page.goto(monitor.driveUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+        await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+      }
+      if (isGoogleLogin(page.url())) {
+        throw new Error('Die Google-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
+      }
+      await waitForDriveReady(page);
+      if (!alreadyAtDestination) {
+        await ensureDrivePath(page, relativePath, monitor);
+        drivePageLocation = { key: locationKey, url: page.url() };
+      }
+      const newName = safeFileName(filename);
+      if (await findVisibleDriveItem(page, newName)) {
+        interactivePageNeedsAttention = false;
+        return { duplicate: true, name: newName };
+      }
+      uploadTempDir = await fs.mkdtemp(path.join(DOWNLOAD_DIR, 'schulsync-upload-'));
+      const stagedPath = path.join(uploadTempDir, newName);
+      await fs.copyFile(filePath, stagedPath);
+      const newButton = page.getByRole('button', { name: /^(?:\+ ?)?(?:new|neu|create new|neu erstellen)$/i }).first();
+      await newButton.waitFor({ state: 'visible', timeout: 20_000 });
+      await newButton.click();
+      const uploadAction = page.getByRole('menuitem', { name: /file upload|datei(?:en)? hochladen/i }).first();
+      await uploadAction.waitFor({ state: 'visible', timeout: 10_000 });
+      const [chooser] = await Promise.all([
+        page.waitForEvent('filechooser', { timeout: 15_000 }),
+        uploadAction.click(),
+      ]);
+      await chooser.setFiles(stagedPath);
+      logEvent('info', 'Datei an Google Drive übergeben; warte auf sichtbaren Upload: ' + safeFileName(newName), { monitor: monitor.label });
+      await waitForDriveUploadNotice(page, 120_000);
+      await waitForDriveItem(page, newName, 30_000);
+      interactivePageNeedsAttention = false;
+      return { duplicate: false, name: newName };
+    } catch (error) {
+      interactivePageNeedsAttention = true;
+      throw error;
+    } finally {
+      if (uploadTempDir) await fs.rm(uploadTempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+}
+
 async function uploadPdfToDrive(monitor, filename, pdfPath, relativePath = '') {
-  const connected = await getBrowser();
-  const page = await connected.context.newPage();
-  try {
-    await page.goto(monitor.driveUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
-    if (isGoogleLogin(page.url())) {
-      throw new Error('Die Google-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
-    }
-    await waitForDriveReady(page);
-    await ensureDrivePath(page, relativePath, monitor);
-    const newName = pdfFileName(monitor, filename);
-    if (await findVisibleDriveItem(page, newName)) {
-      return { duplicate: true, name: newName };
-    }
-    const newButton = page.getByRole('button', { name: /^(?:\+ ?)?(?:new|neu|create new|neu erstellen)$/i }).first();
-    await newButton.waitFor({ state: 'visible', timeout: 20_000 });
-    await newButton.click();
-    const uploadAction = page.getByRole('menuitem', { name: /file upload|datei(?:en)? hochladen/i }).first();
-    await uploadAction.waitFor({ state: 'visible', timeout: 10_000 });
-    const [chooser] = await Promise.all([
-      page.waitForEvent('filechooser', { timeout: 15_000 }),
-      uploadAction.click(),
-    ]);
-    await chooser.setFiles(pdfPath);
-    logEvent('info', 'Datei an Google Drive übergeben; warte auf sichtbaren Upload: ' + safeFileName(newName), { monitor: monitor.label });
-    await waitForDriveUploadNotice(page, 120_000);
-    await waitForDriveItem(page, newName, 30_000);
-    return { duplicate: false, name: newName };
-  } finally {
-    await page.close().catch(() => {});
-  }
+  return uploadFileToDrive(monitor, pdfFileName(filename), pdfPath, relativePath);
 }
 
 async function processQueuedFile(monitor, item) {
@@ -830,7 +952,7 @@ async function processQueuedFile(monitor, item) {
       : 'PDF in Google Drive abgelegt: ' + safeFileName(result.name), { monitor: monitor.label });
   } finally {
     if (converted?.path !== sourcePath) await converted?.cleanup().catch(() => {});
-    if (sourcePath) await fs.rm(sourcePath, { force: true }).catch(() => {});
+    if (sourcePath) await fs.rm(path.dirname(sourcePath), { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -952,11 +1074,28 @@ async function syncMonitor(monitor) {
 }
 
 async function syncAll() {
-  if (syncRunning || !state.monitors.length) return;
+  if (syncRunning || (!state.monitors.length && !taskcardApp?.hasWork())) return;
   syncRunning = true;
   try {
     for (const monitor of state.monitors) await syncMonitor(monitor);
+    await taskcardApp?.syncAll();
   } finally {
+    if (['teams', 'taskcards'].includes(preferredInteractiveTarget) && !interactivePageNeedsAttention) {
+      try {
+        await withBrowserPage('interactive', async (page) => {
+          const host = pageHost(page);
+          const expectedHosts = preferredInteractiveTarget === 'teams'
+            ? host === 'teams.microsoft.com' || host.endsWith('.teams.microsoft.com')
+            : host === 'taskcards.de' || host.endsWith('.taskcards.de');
+          if (!expectedHosts) {
+            await page.goto(preferredInteractiveUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+            drivePageLocation = null;
+          }
+        });
+      } catch (error) {
+        logEvent('warn', 'Der Teams-Tab konnte nach der Übertragung nicht wiederhergestellt werden: ' + publicError(error));
+      }
+    }
     syncRunning = false;
   }
 }
@@ -1111,6 +1250,9 @@ async function handle(req, res) {
   } catch {
     return sendText(res, 400, 'Ungültiger URL-Pfad.');
   }
+  if (pathname === TASKCARD_BASE_PATH || pathname.startsWith(TASKCARD_BASE_PATH + '/')) {
+    return taskcardApp.handle(req, res, pathname);
+  }
   if (pathname === BASE_PATH && BASE_PATH) {
     res.writeHead(308, { Location: BASE_PATH + '/' });
     return res.end();
@@ -1157,6 +1299,18 @@ if (!process.env.APP_PASSWORD || process.env.APP_PASSWORD.length < 14) {
 
 try {
   await loadState();
+  taskcardApp = createTaskcardApp({
+    dataDir: DATA_DIR,
+    downloadDir: DOWNLOAD_DIR,
+    sessionKey,
+    publicBaseUrl: PUBLIC_BASE_URL,
+    withBrowserPage,
+    uploadFileToDrive,
+    logEvent,
+    triggerSync: () => { void syncAll(); },
+    openBrowserPage,
+  });
+  await taskcardApp.load();
 } catch (error) {
   console.error(error.message);
   process.exit(1);
@@ -1172,7 +1326,7 @@ const server = http.createServer((req, res) => {
 server.headersTimeout = 15_000;
 server.requestTimeout = 120_000;
 server.keepAliveTimeout = 5_000;
-server.listen(PORT, HOST, () => console.log('SchulSync listening on ' + HOST + ':' + PORT + BASE_PATH));
+server.listen(PORT, HOST, () => console.log('SchulSync und TaskCard listening on ' + HOST + ':' + PORT + BASE_PATH + ' und ' + TASKCARD_BASE_PATH));
 
 const syncTimer = setInterval(() => { void syncAll(); }, 60_000);
 syncTimer.unref();

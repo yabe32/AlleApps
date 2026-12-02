@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f3f5f8" />
+    <title>TaskCard-Sammlung</title>
+    <link rel="stylesheet" href="/taskcard/style.css" />
+    <script src="/taskcard/app.js" defer></script>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <a class="brand" href="/taskcard/" aria-label="TaskCard-Sammlung Startseite">
+          <span class="brand-mark">T</span><span>TaskCard-Sammlung</span>
+        </a>
+        <div class="top-actions">
+          <a class="quiet-button" href="https://webgbt.duckdns.org/schulsync/">SchulSync</a>
+          <button id="open-browser" class="quiet-button hidden" type="button">Server-Chromium öffnen</button>
+          <button id="logout" class="quiet-button hidden" type="button">Abmelden</button>
+        </div>
+      </header>
+
+      <section id="login-view" class="login-view hidden">
+        <div class="login-card">
+          <div class="eyebrow">DEINE TASKCARDS AN EINEM ORT</div>
+          <h1>TaskCards sammeln</h1>
+          <p>Melde dich mit dem SchulSync-App-Passwort an, um TaskCard-Links und Dateiimporte zu verwalten.</p>
+          <form id="login-form">
+            <label for="password">App-Passwort</label>
+            <input id="password" name="password" type="password" autocomplete="current-password" required />
+            <button class="primary-button full-width" type="submit">Anmelden</button>
+            <div id="login-error" class="notice error hidden" role="alert"></div>
+          </form>
+        </div>
+      </section>
+
+      <section id="app-view" class="hidden">
+        <div class="intro">
+          <div class="eyebrow">SCHULMATERIAL, DAS DU WIEDERFINDEST</div>
+          <h1>Deine TaskCards</h1>
+          <p>Speichere deine Board-Links und öffne sie schnell wieder. SchulSync prüft die Boards automatisch, lädt erkennbare Dateianhänge herunter und legt sie in Google Drive unter <strong>TaskCards / Board / Karte</strong> ab.</p>
+        </div>
+
+        <div id="toast" class="notice hidden" role="status"></div>
+
+        <section class="section-block">
+          <div class="section-heading">
+            <div><div class="eyebrow">GOOGLE DRIVE</div><h2>Zielordner</h2></div>
+          </div>
+          <form id="drive-form" class="drive-form">
+            <label for="drive-url">Google-Drive-Ordner, in dem TaskCards abgelegt werden
+              <input id="drive-url" name="driveUrl" type="url" inputmode="url" placeholder="https://drive.google.com/drive/folders/..." required />
+            </label>
+            <button class="secondary-button" type="submit">Zielordner speichern</button>
+            <div id="drive-error" class="notice error hidden" role="alert"></div>
+          </form>
+          <p class="help-text">Der Drive-Ordner wird für alle gespeicherten Boards verwendet. Die App erstellt darunter automatisch einen Ordner pro Board und, wenn erkennbar, einen Unterordner pro Karte.</p>
+        </section>
+
+        <section class="section-block">
+          <div class="section-heading">
+            <div><div class="eyebrow">DEINE SAMMLUNG</div><h2>TaskCard-Link hinzufügen</h2></div>
+            <button id="sync-now" class="secondary-button" type="button">Jetzt synchronisieren</button>
+          </div>
+          <form id="board-form" class="board-form">
+            <label for="board-label">Name
+              <input id="board-label" name="label" maxlength="120" placeholder="z. B. Biologie – Genetik" required />
+            </label>
+            <label for="board-url">TaskCard-Link
+              <input id="board-url" name="url" type="url" inputmode="url" placeholder="https://www.taskcards.de/..." required />
+            </label>
+            <button id="add-board" class="primary-button" type="submit">Link speichern</button>
+            <div id="board-error" class="notice error hidden" role="alert"></div>
+          </form>
+          <p class="help-text">Nach dem Speichern startet der Import automatisch. Neue erkennbare Dateien werden anschließend etwa jede Minute geprüft. Die Links und Importstände bleiben bei Updates im persistenten Docker-Datenvolume erhalten.</p>
+          <div class="list-heading"><h3>Gespeicherte Boards</h3><span id="board-count" class="count-pill">0</span></div>
+          <div id="boards-empty" class="empty-state">Noch keine TaskCards gespeichert.</div>
+          <div id="boards" class="board-list"></div>
+        </section>
+        <footer class="footer-note">TaskCards-Anmeldung und Dateizugriff verwenden das Chromium-Profil des Servers. Bei einer abgelaufenen Anmeldung öffne Server-Chromium und melde dich erneut an.</footer>
+      </section>
+    </main>
+  </body>
+</html>

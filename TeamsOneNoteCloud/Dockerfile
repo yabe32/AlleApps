@@ -5,10 +5,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --chown=node:node package.json package-lock.json ./
+COPY --chown=node:node TeamsOneNoteCloud/package.json TeamsOneNoteCloud/package-lock.json ./
 RUN npm ci --omit=dev
-COPY --chown=node:node server.mjs ./server.mjs
-COPY --chown=node:node public ./public
+COPY --chown=node:node TeamsOneNoteCloud/server.mjs ./server.mjs
+COPY --chown=node:node TeamsOneNoteCloud/public ./public
+COPY --chown=node:node Taskcard /Taskcard
 RUN mkdir -p /data /schulsync-downloads && chown node:node /data /schulsync-downloads
 
 USER node

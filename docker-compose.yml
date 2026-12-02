@@ -29,7 +29,8 @@ services:
 
   schulsync:
     build:
-      context: ./TeamsOneNoteCloud
+      context: .
+      dockerfile: TeamsOneNoteCloud/Dockerfile
     restart: unless-stopped
     init: true
     env_file:

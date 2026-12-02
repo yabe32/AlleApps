@@ -30,7 +30,7 @@ function setBrowserStatus(data) {
   $('browser-link').href = remoteUrl;
   $('open-browser').href = remoteUrl;
   status.textContent = data.connected
-    ? 'Chromium verbunden · ' + data.pageCount + ' Tab(s)'
+    ? 'Chromium verbunden · ' + data.pageCount + '/2 Tabs'
     : 'Chromium nicht erreichbar';
   status.classList.toggle('online', Boolean(data.connected));
   status.classList.toggle('offline', !data.connected);
