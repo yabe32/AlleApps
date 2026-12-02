@@ -2,6 +2,7 @@ const BASE = '/schulsync';
 const $ = (id) => document.getElementById(id);
 const loginView = $('login-view');
 const appView = $('app-view');
+let browserConnected = false;
 
 async function request(path, options = {}) {
   const response = await fetch(BASE + '/api' + path, {
@@ -23,6 +24,7 @@ function showNotice(message, kind = 'info') {
 }
 
 function setBrowserStatus(data) {
+  browserConnected = Boolean(data.connected);
   const status = $('browser-status');
   const remoteUrl = data.remoteUrl || 'https://browseer.duckdns.org';
   $('browser-link').href = remoteUrl;
@@ -57,12 +59,42 @@ function renderMonitors(monitors) {
       status.classList.add('error-text');
     } else if (monitor.pending) {
       status.textContent = monitor.pending + ' Datei(en) warten auf Übertragung';
+    } else if (monitor.baselineCount) {
+      status.textContent = monitor.baselineCount + ' vorhandene Datei(en) zum manuellen Import bereit';
     } else if (monitor.lastSyncAt) {
       status.textContent = 'Zuletzt geprüft: ' + new Date(monitor.lastSyncAt).toLocaleString('de-DE');
     } else {
       status.textContent = 'Wird überwacht';
     }
     copy.append(title, status);
+    const actions = document.createElement('div');
+    actions.className = 'monitor-actions';
+    const importButton = document.createElement('button');
+    importButton.className = 'secondary-button import-existing-button';
+    importButton.type = 'button';
+    importButton.textContent = 'Alle vorhandenen importieren';
+    importButton.disabled = !browserConnected;
+    importButton.addEventListener('click', async () => {
+      importButton.disabled = true;
+      importButton.textContent = 'Bestand wird geprüft …';
+      try {
+        const result = await request('/monitors/' + encodeURIComponent(monitor.id) + '/import-existing', {
+          method: 'POST',
+          body: '{}',
+        });
+        await refreshData();
+        showNotice(result.queuedFiles
+          ? result.queuedFiles + ' vorhandene Datei(en) werden für „' + monitor.label + '“ importiert.'
+          : 'Für „' + monitor.label + '“ gibt es keine noch nicht importierten Dateien.', 'success');
+      } catch (error) {
+        showNotice(error.message, 'error');
+      } finally {
+        if (importButton.isConnected) {
+          importButton.disabled = !browserConnected;
+          importButton.textContent = 'Alle vorhandenen importieren';
+        }
+      }
+    });
     const remove = document.createElement('button');
     remove.className = 'link-button';
     remove.type = 'button';
@@ -77,7 +109,8 @@ function renderMonitors(monitors) {
         showNotice(error.message, 'error');
       }
     });
-    row.append(copy, remove);
+    actions.append(importButton, remove);
+    row.append(copy, actions);
     list.append(row);
   }
 }
@@ -116,9 +149,9 @@ async function refreshData() {
       request('/logs'),
       request('/browser/status'),
     ]);
+    setBrowserStatus(browserResult);
     renderMonitors(monitorResult.monitors || []);
     renderLogs(logResult.logs || []);
-    setBrowserStatus(browserResult);
   } catch (error) {
     showNotice(error.message, 'error');
   }
@@ -196,7 +229,7 @@ $('monitor-form').addEventListener('submit', async (event) => {
     });
     $('monitor-form').reset();
     await refreshData();
-    showNotice('Ordner hinzugefügt. ' + result.existingFiles + ' vorhandene Datei(en) werden nach Google Drive importiert; danach folgen neue Dateien automatisch.', 'success');
+    showNotice('Ordner hinzugefügt. ' + result.existingFiles + ' vorhandene Datei(en) bleiben zunächst übersprungen. Neue Dateien werden automatisch übertragen; den bisherigen Bestand kannst du je Fach per Knopfdruck importieren.', 'success');
   } catch (error) {
     errorBox.textContent = error.message;
     errorBox.classList.remove('hidden');

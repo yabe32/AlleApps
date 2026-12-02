@@ -57,6 +57,7 @@ async function loadState() {
   await fs.mkdir(DATA_DIR, { recursive: true, mode: 0o700 });
   await fs.mkdir(DOWNLOAD_DIR, { recursive: true, mode: 0o770 });
   sessionKey = await loadKey(sessionKeyFile);
+  let migrated = false;
   try {
     const parsed = JSON.parse(await fs.readFile(stateFile, 'utf8'));
     state = {
@@ -65,11 +66,46 @@ async function loadState() {
       monitors: Array.isArray(parsed.monitors) ? parsed.monitors : [],
       logs: Array.isArray(parsed.logs) ? parsed.logs : [],
     };
+    for (const monitor of state.monitors) {
+      monitor.seen ||= {};
+      monitor.pending ||= [];
+      if (monitor.queuePolicyVersion === 1) continue;
+
+      const activeKeys = new Set();
+      const pending = [];
+      for (const item of monitor.pending) {
+        if (item.queueType) {
+          activeKeys.add(item.key);
+          pending.push(item);
+          continue;
+        }
+        if (!item.key) continue;
+        const previous = monitor.seen[item.key] || {};
+        if (!['uploaded', 'already-present', 'unsupported'].includes(previous.status)) {
+          monitor.seen[item.key] = {
+            ...previous,
+            name: item.name || previous.name,
+            relativePath: item.relativePath || previous.relativePath || '',
+            status: 'baseline',
+            discoveredAt: previous.discoveredAt || monitor.startedAt,
+          };
+        }
+      }
+      monitor.pending = pending;
+      for (const [key, previous] of Object.entries(monitor.seen)) {
+        if (previous?.status === 'queued' && !activeKeys.has(key)) {
+          monitor.seen[key] = { ...previous, status: 'baseline' };
+        }
+      }
+      monitor.queuePolicyVersion = 1;
+      migrated = true;
+    }
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     state = emptyState();
     await saveState();
   }
+  if (migrated) await saveState();
 }
 
 async function saveState() {
@@ -291,10 +327,9 @@ function safeFileName(value) {
   return (clean || 'Datei').slice(0, 160);
 }
 
-function pdfFileName(monitor, sourceName, relativePath = '') {
+function pdfFileName(monitor, sourceName) {
   const stem = path.basename(sourceName).replace(/\.[^.]+$/, '') || 'Datei';
-  const folderParts = relativePath.split('/').filter(Boolean).map(safeFileName);
-  const filename = [safeFileName(monitor.label), ...folderParts, safeFileName(stem)].join(' - ');
+  const filename = [safeFileName(monitor.label), safeFileName(stem)].join(' - ');
   return filename.slice(0, 216) + '.pdf';
 }
 
@@ -665,6 +700,85 @@ async function convertToPdf(filename, sourcePath) {
   }
 }
 
+async function driveListing(page) {
+  const listings = page.locator('[role="grid"], [role="treegrid"]');
+  return await listings.count() ? listings.last() : page;
+}
+
+async function findVisibleDriveItem(page, name) {
+  const listing = await driveListing(page);
+  const matches = listing.getByText(name, { exact: true });
+  const count = await matches.count();
+  for (let index = 0; index < count; index += 1) {
+    const item = matches.nth(index);
+    if (await item.isVisible().catch(() => false)) return item;
+  }
+  return null;
+}
+
+async function waitForDriveItem(page, name, timeout = 30_000) {
+  const listing = await driveListing(page);
+  const item = listing.getByText(name, { exact: true }).first();
+  await item.waitFor({ state: 'visible', timeout });
+  return item;
+}
+
+async function waitForDriveUploadNotice(page, timeout = 120_000) {
+  const notices = page.getByText(/upload complete|uploaded|hochgeladen|upload abgeschlossen/i);
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    const count = await notices.count();
+    for (let index = 0; index < count; index += 1) {
+      if (await notices.nth(index).isVisible().catch(() => false)) return;
+    }
+    await page.waitForTimeout(500);
+  }
+  throw new Error('Google Drive hat den Upload nicht als abgeschlossen bestätigt.');
+}
+
+async function waitForDriveReady(page) {
+  const newButton = page.getByRole('button', { name: /^(?:\+ ?)?(?:new|neu|create new|neu erstellen)$/i }).first();
+  await newButton.waitFor({ state: 'visible', timeout: 45_000 });
+}
+
+async function enterDriveFolder(page, folderName) {
+  const item = await waitForDriveItem(page, folderName);
+  const previousUrl = page.url();
+  await item.dblclick();
+  await page.waitForFunction((url) => window.location.href !== url, previousUrl, { timeout: 20_000 });
+  await waitForDriveReady(page);
+}
+
+async function createDriveFolder(page, folderName, monitor) {
+  const newButton = page.getByRole('button', { name: /^(?:\+ ?)?(?:new|neu|create new|neu erstellen)$/i }).first();
+  await newButton.click();
+  const folderAction = page.getByRole('menuitem', { name: /new folder|neuer ordner/i }).first();
+  await folderAction.waitFor({ state: 'visible', timeout: 10_000 });
+  await folderAction.click();
+
+  const dialog = page.getByRole('dialog').last();
+  await dialog.waitFor({ state: 'visible', timeout: 10_000 });
+  const nameInput = dialog.getByRole('textbox').first();
+  await nameInput.fill(folderName);
+  await dialog.getByRole('button', { name: /^(?:create|erstellen)$/i }).click();
+  await dialog.waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => {});
+  logEvent('info', 'Google-Drive-Unterordner angelegt: ' + safeFileName(folderName), { monitor: monitor.label });
+  await waitForDriveItem(page, folderName, 30_000);
+}
+
+async function ensureDrivePath(page, relativePath, monitor) {
+  const folderParts = String(relativePath || '').split('/').filter(Boolean).map(safeFileName);
+  for (const folderName of folderParts) {
+    let folder = await findVisibleDriveItem(page, folderName);
+    if (!folder) {
+      await createDriveFolder(page, folderName, monitor);
+      folder = await findVisibleDriveItem(page, folderName);
+    }
+    if (!folder) throw new Error('Google-Drive-Ordner ist nach dem Anlegen nicht sichtbar: ' + folderName);
+    await enterDriveFolder(page, folderName);
+  }
+}
+
 async function uploadPdfToDrive(monitor, filename, pdfPath, relativePath = '') {
   const connected = await getBrowser();
   const page = await connected.context.newPage();
@@ -674,8 +788,10 @@ async function uploadPdfToDrive(monitor, filename, pdfPath, relativePath = '') {
     if (isGoogleLogin(page.url())) {
       throw new Error('Die Google-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
     }
-    const newName = pdfFileName(monitor, filename, relativePath);
-    if (await page.getByText(newName, { exact: true }).count()) {
+    await waitForDriveReady(page);
+    await ensureDrivePath(page, relativePath, monitor);
+    const newName = pdfFileName(monitor, filename);
+    if (await findVisibleDriveItem(page, newName)) {
       return { duplicate: true, name: newName };
     }
     const newButton = page.getByRole('button', { name: /^(?:\+ ?)?(?:new|neu|create new|neu erstellen)$/i }).first();
@@ -688,12 +804,9 @@ async function uploadPdfToDrive(monitor, filename, pdfPath, relativePath = '') {
       uploadAction.click(),
     ]);
     await chooser.setFiles(pdfPath);
-
-    const success = page.getByText(/upload complete|uploaded|hochgeladen|upload abgeschlossen/i).first();
-    await success.waitFor({ state: 'visible', timeout: 120_000 }).catch(() => {});
-    if (!(await success.count())) {
-      await page.getByText(newName, { exact: true }).waitFor({ state: 'visible', timeout: 30_000 });
-    }
+    logEvent('info', 'Datei an Google Drive übergeben; warte auf sichtbaren Upload: ' + safeFileName(newName), { monitor: monitor.label });
+    await waitForDriveUploadNotice(page, 120_000);
+    await waitForDriveItem(page, newName, 30_000);
     return { duplicate: false, name: newName };
   } finally {
     await page.close().catch(() => {});
@@ -721,13 +834,21 @@ async function processQueuedFile(monitor, item) {
   }
 }
 
-function enqueueNewFiles(monitor, files) {
+function enqueueNewFiles(monitor, files, queueType = 'new') {
   monitor.seen ||= {};
   monitor.pending ||= [];
   let added = 0;
   for (const file of files) {
-    if (monitor.seen[file.key]) continue;
-    monitor.seen[file.key] = { name: file.name, status: 'queued', discoveredAt: new Date().toISOString() };
+    const previous = monitor.seen[file.key];
+    if (previous && !(queueType === 'backfill' && previous.status === 'baseline')) continue;
+    monitor.seen[file.key] = {
+      ...previous,
+      name: file.name,
+      relativePath: file.relativePath || '',
+      status: 'queued',
+      queueType,
+      discoveredAt: previous?.discoveredAt || new Date().toISOString(),
+    };
     monitor.pending.push({
       key: file.key,
       name: file.name,
@@ -735,6 +856,7 @@ function enqueueNewFiles(monitor, files) {
       size: file.size,
       folderUrl: file.folderUrl,
       relativePath: file.relativePath || '',
+      queueType,
       attempts: 0,
       retryAt: null,
     });
@@ -743,10 +865,28 @@ function enqueueNewFiles(monitor, files) {
   return added;
 }
 
-function enqueueBaselineFiles(monitor, files) {
-  const existingFiles = files.filter((file) => monitor.seen?.[file.key]?.status === 'baseline');
-  for (const file of existingFiles) delete monitor.seen[file.key];
-  return enqueueNewFiles(monitor, existingFiles);
+function markExistingFilesAsBaseline(monitor, files) {
+  monitor.seen ||= {};
+  const activeKeys = new Set((monitor.pending || []).map((item) => item.key));
+  let added = 0;
+  for (const file of files) {
+    const previous = monitor.seen[file.key];
+    if (activeKeys.has(file.key) || ['uploaded', 'already-present', 'unsupported'].includes(previous?.status)) continue;
+    if (!previous || previous.status === 'queued') {
+      monitor.seen[file.key] = {
+        ...previous,
+        name: file.name,
+        relativePath: file.relativePath || '',
+        status: 'baseline',
+        discoveredAt: previous?.discoveredAt || monitor.startedAt,
+      };
+      added += 1;
+    } else if (previous.status === 'baseline') {
+      previous.relativePath = file.relativePath || '';
+    }
+  }
+  monitor.existingFilesPolicyVersion = 1;
+  return added;
 }
 
 async function syncMonitor(monitor) {
@@ -756,26 +896,18 @@ async function syncMonitor(monitor) {
     monitor.lastSyncAt = new Date().toISOString();
     monitor.seen ||= {};
     monitor.pending ||= [];
-    if (!monitor.recursiveBaselineInitialized) {
-      for (const file of files) {
-        if (!file.relativePath || monitor.seen[file.key]) continue;
-        monitor.seen[file.key] = {
-          name: file.name,
-          relativePath: file.relativePath,
-          status: 'baseline',
-          discoveredAt: monitor.startedAt,
-        };
-      }
-      monitor.recursiveBaselineInitialized = true;
-      logEvent('info', 'Unterordner wurden in die Überwachung aufgenommen.', { monitor: monitor.label });
+    if (monitor.existingFilesPolicyVersion !== 1) {
+      const baselineCount = markExistingFilesAsBaseline(monitor, files);
+      logEvent('info', 'Vorhandene Dateien werden übersprungen und können je Fach manuell importiert werden (' + baselineCount + ' neu erkannt).', { monitor: monitor.label });
     }
-    const baselineCount = enqueueBaselineFiles(monitor, files);
+    for (const file of files) {
+      const previous = monitor.seen[file.key];
+      if (previous?.status === 'baseline') previous.relativePath = file.relativePath || '';
+    }
     const newFiles = files.filter((file) => !monitor.seen[file.key]);
     const newFileCount = enqueueNewFiles(monitor, newFiles);
-    if (baselineCount) {
-      logEvent('info', baselineCount + ' vorhandene Datei(en) werden nach Google Drive importiert.', { monitor: monitor.label });
-    }
-    if (baselineCount || newFileCount) await saveState();
+    if (newFileCount) logEvent('info', newFileCount + ' neue Datei(en) werden nach Google Drive übertragen.', { monitor: monitor.label });
+    await saveState();
     if (previousError) logEvent('info', 'Ordnerprüfung wieder aktiv: ' + safeFileName(monitor.label), { monitor: monitor.label });
     monitor.lastError = null;
 
@@ -836,6 +968,7 @@ function publicMonitor(monitor) {
     startedAt: monitor.startedAt,
     lastSyncAt: monitor.lastSyncAt || null,
     pending: monitor.pending?.length || 0,
+    baselineCount: Object.values(monitor.seen || {}).filter((item) => item?.status === 'baseline').length,
     lastError: monitor.lastError || null,
   };
 }
@@ -905,16 +1038,47 @@ async function api(req, res, pathname) {
       driveUrl,
       startedAt: new Date().toISOString(),
       recursiveBaselineInitialized: true,
+      existingFilesPolicyVersion: 1,
+      queuePolicyVersion: 1,
       pending: [],
       seen: {},
     };
     const currentFiles = await scanSharePointFolder(monitor);
-    const queuedFiles = enqueueNewFiles(monitor, currentFiles);
+    for (const file of currentFiles) {
+      monitor.seen[file.key] = {
+        name: file.name,
+        relativePath: file.relativePath || '',
+        status: 'baseline',
+        discoveredAt: monitor.startedAt,
+      };
+    }
     monitor.lastSyncAt = new Date().toISOString();
     state.monitors.push(monitor);
     await saveState();
-    logEvent('info', 'Ordner wird überwacht: ' + label + '. ' + queuedFiles + ' vorhandene Datei(en) werden nach Google Drive importiert.', { monitor: label });
+    logEvent('info', 'Ordner wird überwacht: ' + label + '. ' + currentFiles.length + ' vorhandene Datei(en) bleiben zunächst übersprungen; der Bestandsimport startet per Knopfdruck.', { monitor: label });
     return sendJson(res, 201, { monitor: publicMonitor(monitor), existingFiles: currentFiles.length });
+  }
+  const importExisting = apiPath.match(/^\/monitors\/([^/]+)\/import-existing$/);
+  if (req.method === 'POST' && importExisting) {
+    const id = decodeURIComponent(importExisting[1]);
+    const monitor = state.monitors.find((item) => item.id === id);
+    if (!monitor) return sendJson(res, 404, { error: 'Diese Ordnerüberwachung wurde nicht gefunden.' });
+    const files = await scanSharePointFolder(monitor);
+    if (monitor.existingFilesPolicyVersion !== 1) markExistingFilesAsBaseline(monitor, files);
+    const activeKeys = new Set((monitor.pending || []).map((item) => item.key));
+    const candidates = files.filter((file) => {
+      if (activeKeys.has(file.key)) return false;
+      const status = monitor.seen?.[file.key]?.status;
+      return !['uploaded', 'already-present', 'unsupported', 'queued'].includes(status);
+    });
+    const queuedFiles = enqueueNewFiles(monitor, candidates, 'backfill');
+    monitor.lastSyncAt = new Date().toISOString();
+    await saveState();
+    logEvent('info', queuedFiles
+      ? 'Manueller Bestandsimport gestartet: ' + queuedFiles + ' Datei(en) für ' + safeFileName(monitor.label) + '.'
+      : 'Keine noch nicht importierten Dateien für ' + safeFileName(monitor.label) + ' gefunden.', { monitor: monitor.label });
+    if (queuedFiles) void syncAll();
+    return sendJson(res, 202, { ok: true, queuedFiles, existingFiles: files.length, monitor: publicMonitor(monitor) });
   }
   const removeMonitor = apiPath.match(/^\/monitors\/([^/]+)$/);
   if (req.method === 'DELETE' && removeMonitor) {
@@ -978,7 +1142,7 @@ async function handle(req, res) {
     res.writeHead(200, {
       'Content-Type': contentType,
       'Content-Length': body.length,
-      'Cache-Control': 'public, max-age=300',
+      'Cache-Control': 'no-cache',
       'X-Content-Type-Options': 'nosniff',
     });
     return res.end(body);

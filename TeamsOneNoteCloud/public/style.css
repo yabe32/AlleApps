@@ -66,6 +66,8 @@ input:focus { border-color: #7f9af3; box-shadow: 0 0 0 3px #315ee81c; }
 .monitor-copy strong { font-size: 13px; overflow-wrap: anywhere; }
 .monitor-copy span { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
 .monitor-copy .error-text { color: var(--red); }
+.monitor-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; }
+.import-existing-button { min-height: 34px; padding: 7px 10px; font-size: 11px; }
 .link-button { padding: 7px 0; color: #657087; border: 0; background: transparent; font-size: 12px; font-weight: 600; }
 .link-button:hover { color: var(--red); }
 .logs-list { display: grid; }
@@ -94,5 +96,6 @@ input:focus { border-color: #7f9af3; box-shadow: 0 0 0 3px #315ee81c; }
   .browser-actions { align-items: stretch; flex-direction: column; }
   .browser-actions > * { width: 100%; }
   .monitor-row { align-items: flex-start; }
+  .monitor-actions { width: 100%; justify-content: space-between; }
   .login-card { padding: 23px; }
 }
