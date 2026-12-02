@@ -217,7 +217,6 @@ export function createTaskcardApp(options) {
       }
       const items = await page.evaluate(() => {
         const extension = /\.[a-z0-9]{1,12}$/i;
-        const supported = /\.(?:pdf|docx?|docm|odt|rtf|txt|csv|xlsx?|xlsm|ods|pptx?|pptm|odp|png|jpe?g|gif|webp|svg|zip|7z|rar|mp3|mp4|mov|wav|m4a|json|xml|md|html?)$/i;
         const results = [];
         for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
           let url;
@@ -237,9 +236,9 @@ export function createTaskcardApp(options) {
             catch { fromUrl = url.pathname.split('/').filter(Boolean).at(-1) || ''; }
           }
           const name = declaredName && extension.test(declaredName) ? declaredName : fromUrl;
-          const attachmentRoute = /\/(?:files?|attachments?|downloads?)(?:\/|$)/i.test(url.pathname);
-          const isDownload = anchor.hasAttribute('download') || attachmentRoute || supported.test(name);
-          if (!isDownload || !name || (!supported.test(name) && !attachmentRoute && !anchor.hasAttribute('download'))) continue;
+          const attachmentRoute = /\/(?:files?|attachments?|downloads?)(?:\/|$)/i.test(url.pathname) || Boolean(fileContainer);
+          const isDownload = anchor.hasAttribute('download') || attachmentRoute || extension.test(name);
+          if (!isDownload || !name) continue;
           const card = anchor.closest('[role="article"], [data-testid*="card" i], [class*="card" i], article') || anchor.parentElement;
           const cardTitle = String(card?.querySelector('h1,h2,h3,h4,[role="heading"]')?.innerText || '').trim().slice(0, 120);
           results.push({ url: url.toString(), name, cardTitle });
