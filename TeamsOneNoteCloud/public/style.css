@@ -65,6 +65,8 @@ input:focus { border-color: #7f9af3; box-shadow: 0 0 0 3px #315ee81c; }
 .monitor-copy { display: grid; gap: 4px; min-width: 0; }
 .monitor-copy strong { font-size: 13px; overflow-wrap: anywhere; }
 .monitor-copy span { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.drive-folder-link { color: var(--blue); font-size: 11px; font-weight: 700; text-decoration: none; }
+.drive-folder-link:hover { text-decoration: underline; }
 .monitor-copy .error-text { color: var(--red); }
 .monitor-actions { display: flex; align-items: center; justify-content: flex-end; gap: 12px; flex-wrap: wrap; }
 .import-existing-button { min-height: 34px; padding: 7px 10px; font-size: 11px; }

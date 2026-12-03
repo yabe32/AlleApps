@@ -63,8 +63,16 @@
             <button id="sync-button" class="secondary-button" type="button">Jetzt prüfen</button>
           </div>
           <div class="setup-note">
-            <strong>So findest du die Teams-Ordneradresse:</strong> Öffne in Teams den Kanal, wähle <em>Dateien</em> und dann <em>In SharePoint öffnen</em>. Kopiere die Adresse dieses Ordners. In Google Drive öffne den Zielordner und kopiere dessen URL.
+            <strong>So findest du die Ordneradressen:</strong> Öffne in Teams den Kanal, wähle <em>Dateien</em> und dann <em>In SharePoint öffnen</em>. Kopiere die Adresse dieses Ordners. In Google Drive kopierst du einmal die URL des Stammordners, in dem SchulSync die Fachordner anlegen soll.
           </div>
+          <form id="drive-root-form" class="monitor-form">
+            <label for="drive-root-url">Google-Drive-Stammordner (einmalig)
+              <input id="drive-root-url" name="driveRootUrl" type="url" inputmode="url" placeholder="https://drive.google.com/drive/folders/..." required />
+            </label>
+            <button id="save-drive-root" class="primary-button" type="submit">Stammordner speichern</button>
+            <div id="drive-root-error" class="notice error hidden" role="alert"></div>
+          </form>
+          <p class="help-text">SchulSync legt darin automatisch für jedes Fach einen eigenen Ordner an und speichert dessen Link. Dateien aus SharePoint-Unterordnern landen in passenden Unterordnern des Fachordners.</p>
           <form id="monitor-form" class="monitor-form">
             <label for="monitor-label">Name für diese Verbindung
               <input id="monitor-label" name="label" maxlength="120" placeholder="z. B. Latein – Klasse 10" required />
@@ -72,13 +80,10 @@
             <label for="source-url">Teams-Dateiordner (SharePoint-URL)
               <input id="source-url" name="sourceUrl" type="url" inputmode="url" placeholder="https://schule.sharepoint.com/..." required />
             </label>
-            <label for="drive-url">Zielordner (Google-Drive-URL)
-              <input id="drive-url" name="driveUrl" type="url" inputmode="url" placeholder="https://drive.google.com/drive/folders/..." required />
-            </label>
-            <button id="add-monitor" class="primary-button" type="submit">Ordner hinzufügen</button>
+            <button id="add-monitor" class="primary-button" type="submit" disabled>Ordner hinzufügen</button>
             <div id="form-error" class="notice error hidden" role="alert"></div>
           </form>
-          <p class="help-text">Beim Hinzufügen werden vorhandene Dateien zunächst nur erfasst und nicht heruntergeladen. Mit „Alle vorhandenen importieren“ startest du den einmaligen Import für dieses Fach. Danach werden neu auftauchende Dateien ungefähr jede Minute geprüft. Dateien aus SharePoint-Unterordnern landen in gleichnamigen Unterordnern im ausgewählten Google-Drive-Zielordner.</p>
+          <p class="help-text">Beim Hinzufügen werden vorhandene Dateien zunächst nur erfasst und nicht heruntergeladen. Mit „Alle vorhandenen importieren“ startest du den einmaligen Import für dieses Fach. Danach werden neue Dateien ungefähr jede Minute geprüft. Dateien aus SharePoint-Unterordnern landen in gleichnamigen Unterordnern im automatisch erstellten Fachordner.</p>
           <div class="monitor-heading"><h3>Überwachte Ordner</h3><span id="monitor-count" class="count-pill">0</span></div>
           <div id="monitors-empty" class="empty-state">Noch kein Ordner wird überwacht.</div>
           <div id="monitors-list" class="monitor-list"></div>

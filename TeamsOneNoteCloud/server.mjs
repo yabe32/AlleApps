@@ -49,7 +49,7 @@ function normalizeBasePath(value) {
 }
 
 function emptyState() {
-  return { monitors: [], logs: [] };
+  return { driveRootUrl: '', monitors: [], logs: [] };
 }
 
 async function loadKey(file) {
@@ -75,42 +75,44 @@ async function loadState() {
     state = {
       ...emptyState(),
       ...parsed,
+      driveRootUrl: typeof parsed.driveRootUrl === 'string' ? parsed.driveRootUrl : '',
       monitors: Array.isArray(parsed.monitors) ? parsed.monitors : [],
       logs: Array.isArray(parsed.logs) ? parsed.logs : [],
     };
     for (const monitor of state.monitors) {
       monitor.seen ||= {};
       monitor.pending ||= [];
-      if (monitor.queuePolicyVersion === 1) continue;
-
-      const activeKeys = new Set();
-      const pending = [];
-      for (const item of monitor.pending) {
-        if (item.queueType) {
-          activeKeys.add(item.key);
-          pending.push(item);
-          continue;
+      if (monitor.queuePolicyVersion !== 1) {
+        const activeKeys = new Set();
+        const pending = [];
+        for (const item of monitor.pending) {
+          if (item.queueType) {
+            activeKeys.add(item.key);
+            pending.push(item);
+            continue;
+          }
+          if (!item.key) continue;
+          const previous = monitor.seen[item.key] || {};
+          if (!['uploaded', 'already-present', 'unsupported'].includes(previous.status)) {
+            monitor.seen[item.key] = {
+              ...previous,
+              name: item.name || previous.name,
+              relativePath: item.relativePath || previous.relativePath || '',
+              status: 'baseline',
+              discoveredAt: previous.discoveredAt || monitor.startedAt,
+            };
+          }
         }
-        if (!item.key) continue;
-        const previous = monitor.seen[item.key] || {};
-        if (!['uploaded', 'already-present', 'unsupported'].includes(previous.status)) {
-          monitor.seen[item.key] = {
-            ...previous,
-            name: item.name || previous.name,
-            relativePath: item.relativePath || previous.relativePath || '',
-            status: 'baseline',
-            discoveredAt: previous.discoveredAt || monitor.startedAt,
-          };
+        monitor.pending = pending;
+        for (const [key, previous] of Object.entries(monitor.seen)) {
+          if (previous?.status === 'queued' && !activeKeys.has(key)) {
+            monitor.seen[key] = { ...previous, status: 'baseline' };
+          }
         }
+        monitor.queuePolicyVersion = 1;
+        migrated = true;
       }
-      monitor.pending = pending;
-      for (const [key, previous] of Object.entries(monitor.seen)) {
-        if (previous?.status === 'queued' && !activeKeys.has(key)) {
-          monitor.seen[key] = { ...previous, status: 'baseline' };
-        }
-      }
-      monitor.queuePolicyVersion = 1;
-      migrated = true;
+      if (migratePendingFileKeys(monitor)) migrated = true;
     }
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
@@ -254,6 +256,126 @@ function validateDriveUrl(value) {
     throw Object.assign(new Error('Bitte die URL eines konkreten Google-Drive-Ordners verwenden.'), { statusCode: 400 });
   }
   return url;
+}
+
+function normalizedFilePath(value) {
+  return String(value || '').normalize('NFC').replace(/\\/g, '/').split('/')
+    .map((part) => part.trim()).filter(Boolean).join('/').toLocaleLowerCase('en-US');
+}
+
+function normalizedFileName(value) {
+  return String(value || '').normalize('NFC').replace(/\\/g, '/').split('/').pop()
+    .trim().toLocaleLowerCase('en-US');
+}
+
+function hasFinalFileStatus(status) {
+  return ['uploaded', 'already-present', 'unsupported'].includes(status);
+}
+
+function migratePendingFileKeys(monitor) {
+  monitor.seen ||= {};
+  const pendingByKey = new Map();
+  let changed = false;
+
+  for (const item of monitor.pending || []) {
+    if (!item?.name) continue;
+    const oldKey = item.key;
+    const newKey = fingerprint(item);
+    const previous = monitor.seen[oldKey] || {};
+    const existing = monitor.seen[newKey] || {};
+    if (oldKey !== newKey) changed = true;
+
+    if (hasFinalFileStatus(existing.status) || hasFinalFileStatus(previous.status)) {
+      const finalState = hasFinalFileStatus(existing.status) ? existing : previous;
+      monitor.seen[newKey] = {
+        ...previous,
+        ...existing,
+        ...finalState,
+        name: item.name,
+        relativePath: item.relativePath || '',
+      };
+      if (oldKey && oldKey !== newKey) delete monitor.seen[oldKey];
+      changed = true;
+      continue;
+    }
+
+    item.key = newKey;
+    monitor.seen[newKey] = {
+      ...previous,
+      ...existing,
+      name: item.name,
+      relativePath: item.relativePath || '',
+      status: 'queued',
+      queueType: item.queueType || existing.queueType || previous.queueType || 'new',
+    };
+    if (oldKey && oldKey !== newKey) delete monitor.seen[oldKey];
+
+    const duplicate = pendingByKey.get(newKey);
+    if (duplicate) {
+      duplicate.attempts = Math.max(duplicate.attempts || 0, item.attempts || 0);
+      const currentRetry = Date.parse(duplicate.retryAt || '') || 0;
+      const incomingRetry = Date.parse(item.retryAt || '') || 0;
+      if (incomingRetry > currentRetry) duplicate.retryAt = item.retryAt;
+      changed = true;
+    } else {
+      pendingByKey.set(newKey, item);
+    }
+  }
+
+  const nextPending = Array.from(pendingByKey.values());
+  if (nextPending.length !== (monitor.pending || []).length) changed = true;
+  monitor.pending = nextPending;
+  return changed;
+}
+
+function reconcileLegacyFileKeys(monitor, files) {
+  monitor.seen ||= {};
+  let changed = false;
+  const filesByName = new Map();
+  for (const file of files) {
+    const name = normalizedFileName(file.name);
+    if (!filesByName.has(name)) filesByName.set(name, []);
+    filesByName.get(name).push(file);
+  }
+
+  for (const file of files) {
+    const name = normalizedFileName(file.name);
+    const relativePath = normalizedFilePath(file.relativePath);
+    const sameNameFiles = filesByName.get(name) || [];
+    const matches = Object.entries(monitor.seen).filter(([key, previous]) => {
+      if (key === file.key || !previous?.name || normalizedFileName(previous.name) !== name) return false;
+      if (typeof previous.relativePath === 'string') {
+        return normalizedFilePath(previous.relativePath) === relativePath;
+      }
+      return sameNameFiles.length === 1;
+    });
+
+    if (!Object.prototype.hasOwnProperty.call(monitor.seen, file.key) && matches.length === 0) continue;
+    let current = monitor.seen[file.key] || {};
+    const rank = (status) => hasFinalFileStatus(status) ? 3 : status === 'queued' ? 2 : status === 'baseline' ? 1 : 0;
+    for (const [oldKey, previous] of matches) {
+      if (rank(previous.status) > rank(current.status)) current = previous;
+      delete monitor.seen[oldKey];
+      changed = true;
+    }
+
+    if (monitor.seen[file.key] !== current || current.name !== file.name || current.relativePath !== (file.relativePath || '')) {
+      monitor.seen[file.key] = {
+        ...current,
+        name: file.name,
+        relativePath: file.relativePath || '',
+      };
+      changed = true;
+    }
+  }
+
+  const finalKeys = new Set(files.filter((file) => hasFinalFileStatus(monitor.seen[file.key]?.status)).map((file) => file.key));
+  if (finalKeys.size) {
+    const pending = monitor.pending || [];
+    monitor.pending = pending.filter((item) => !finalKeys.has(item.key));
+    if (monitor.pending.length !== pending.length) changed = true;
+  }
+  return changed;
 }
 
 async function configureDownloadBehavior(currentBrowser) {
@@ -430,9 +552,9 @@ function pdfFileName(sourceName) {
 }
 
 function fingerprint(file) {
-  const parts = [file.name, file.modified || '', file.size || '', file.href || ''];
-  if (file.relativePath) parts.push(file.relativePath);
-  return crypto.createHash('sha256').update(parts.join('\0')).digest('hex');
+  return crypto.createHash('sha256')
+    .update([normalizedFilePath(file.relativePath), normalizedFileName(file.name)].join('\0'))
+    .digest('hex');
 }
 
 function sharePointFolderPath(value) {
@@ -519,10 +641,15 @@ async function scanSharePointFolder(monitor) {
           const folderMarker = iconMarkers.some((value) => /folder|ordner/i.test(value)) ||
             accessibleLabels.some((value) => /^(?:open\s+)?(?:folder|ordner)(?:\s+icon)?$/i.test(value.trim()));
           const links = Array.from(row.querySelectorAll('a[href]'));
-          const fileName = lines.find((value) => filePattern.test(value));
+          const fileNameCandidates = [
+            ...links.flatMap((item) => [item.innerText, item.getAttribute('aria-label'), item.getAttribute('title')]),
+            ...lines,
+            ...accessibleLabels,
+          ].map((value) => String(value || '').trim()).filter((value) => filePattern.test(value));
+          const fileName = fileNameCandidates.find((value) => !/^sharepoint(?: \(\d+\))?\.[a-z0-9]{1,8}$/i.test(value)) || fileNameCandidates[0];
 
           if (fileName && !folderMarker) {
-            const anchor = links.find((item) => item.innerText.trim() === fileName) ||
+            const anchor = links.find((item) => item.innerText.trim() === fileName || item.getAttribute('aria-label')?.trim() === fileName || item.getAttribute('title')?.trim() === fileName) ||
               links.find((item) => filePattern.test(item.innerText.trim()));
             const modified = lines.find((value) => /\b\d{1,2}[:.]\d{2}\b/.test(value) || /\b\d{1,2}\.\s*[A-Za-z\u00c4\u00d6\u00dc\u00e4\u00f6\u00fc]+\s*\d{4}\b/.test(value)) || '';
             const size = lines.find((value) => sizePattern.test(value)) || '';
@@ -547,13 +674,18 @@ async function scanSharePointFolder(monitor) {
 
         if (!files.length) {
           for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
-            const name = String(anchor.innerText || anchor.getAttribute('aria-label') || '').trim();
-            if (filePattern.test(name)) files.push({ name, href: anchor.href, modified: '', size: '' });
+            const candidates = [anchor.innerText, anchor.getAttribute('aria-label'), anchor.getAttribute('title'), anchor.getAttribute('download')]
+              .map((value) => String(value || '').trim()).filter((value) => filePattern.test(value));
+            const name = candidates.find((value) => !/^sharepoint(?: \(\d+\))?\.[a-z0-9]{1,8}$/i.test(value)) || candidates[0];
+            if (name) files.push({ name, href: anchor.href, modified: '', size: '' });
           }
         }
 
         const uniqueFiles = new Map();
-        for (const file of files) uniqueFiles.set([file.name, file.href, file.modified, file.size].join('\0'), file);
+        for (const file of files) {
+          const identity = String(file.name || '').normalize('NFC').trim().toLocaleLowerCase('en-US');
+          if (!uniqueFiles.has(identity)) uniqueFiles.set(identity, file);
+        }
         const uniqueFolders = new Map();
         for (const folder of folders) uniqueFolders.set([folder.name, folder.href].join('\0'), folder);
         return {
@@ -627,8 +759,13 @@ function downloadNameKey(value) {
   return path.basename(String(value || '')).normalize('NFC').trim().toLocaleLowerCase('en-US');
 }
 
+function isGenericSharePointName(value) {
+  return /^sharepoint(?: \(\d+\))?(?:\.[a-z0-9]{1,8})?$/i.test(path.basename(String(value || '').trim()));
+}
+
 function waitForCdpDownload(session, expectedFilename, signal) {
   const expected = downloadNameKey(expectedFilename);
+  const expectedIsGeneric = isGenericSharePointName(expectedFilename);
   return new Promise((resolve, reject) => {
     let guid = null;
     let timer;
@@ -642,7 +779,8 @@ function waitForCdpDownload(session, expectedFilename, signal) {
     const onBegin = (event) => {
       const suggested = downloadNameKey(event.suggestedFilename);
       const genericSharePointName = /^sharepoint(?: \(\d+\))?(?:\.[a-z0-9]{1,8})?$/i.test(suggested);
-      if (!guid && (suggested === expected || genericSharePointName)) guid = event.guid;
+      const namedSharePointDownload = expectedIsGeneric && /\.[a-z0-9]{1,8}$/i.test(suggested);
+      if (!guid && (suggested === expected || genericSharePointName || namedSharePointDownload)) guid = event.guid;
     };
     const onProgress = (event) => {
       if (!guid || event.guid !== guid) return;
@@ -691,7 +829,7 @@ async function downloadSharePointFile(monitor, item) {
       if (isMicrosoftLogin(page.url())) {
         throw new Error('Die Microsoft-Anmeldung ist abgelaufen. Melde dich im Chromium-Browser erneut an.');
       }
-      const row = page.getByRole('row').filter({ hasText: item.name }).first();
+      const row = page.getByRole('row').filter({ hasText: item.sourceName || item.name }).first();
       await row.waitFor({ state: 'visible', timeout: 20_000 });
       await row.hover();
       const menuButton = row.locator('button[aria-label*="more options" i], button[aria-label*="weitere optionen" i], button[aria-label*="weitere aktionen" i]').first();
@@ -723,9 +861,14 @@ async function downloadSharePointFile(monitor, item) {
       }
       const failure = await download.failure();
       if (failure) throw new Error('SharePoint-Download fehlgeschlagen: ' + failure);
+      const suggestedName = String(download.suggestedFilename() || '').trim();
+      if (isGenericSharePointName(item.name) && suggestedName && !isGenericSharePointName(suggestedName)) {
+        item.uploadName = safeFileName(suggestedName);
+        logEvent('info', 'Originaldateiname aus dem Download übernommen: ' + item.uploadName, { monitor: monitor.label });
+      }
       downloadTempPath = await waitForDownloadedFile(cdpDownload);
       stagingDir = await fs.mkdtemp(path.join(DOWNLOAD_DIR, 'schulsync-source-'));
-      const filePath = path.join(stagingDir, safeFileName(item.name));
+      const filePath = path.join(stagingDir, safeFileName(item.uploadName || item.name));
       await fs.rename(downloadTempPath, filePath);
       downloadTempPath = null;
       const stat = await fs.stat(filePath);
@@ -885,10 +1028,28 @@ async function uploadFileToDrive(monitor, filename, filePath, relativePath = '')
     let uploadTempDir;
     try {
       const folderParts = String(relativePath || '').split('/').filter(Boolean).map(safeFileName);
-      const locationKey = JSON.stringify([monitor.driveUrl, folderParts]);
+      let baseDriveUrl = monitor.driveUrl;
+      if (monitor.driveRootManaged) {
+        const rootUrl = validateDriveUrl(state.driveRootUrl);
+        if (!monitor.driveFolderUrl) {
+          await page.goto(rootUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+          await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
+          if (isGoogleLogin(page.url())) {
+            throw new Error('Die Google-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Prüfung erneut.');
+          }
+          await waitForDriveReady(page);
+          const subjectFolderName = safeFileName(monitor.driveFolderName || monitor.label);
+          await ensureDrivePath(page, subjectFolderName, monitor);
+          monitor.driveFolderUrl = validateDriveUrl(page.url());
+          await saveState();
+          logEvent('info', 'Google-Drive-Fachordner gespeichert: ' + subjectFolderName, { monitor: monitor.label });
+        }
+        baseDriveUrl = monitor.driveFolderUrl;
+      }
+      const locationKey = JSON.stringify([baseDriveUrl, folderParts]);
       const alreadyAtDestination = drivePageLocation?.key === locationKey && page.url() === drivePageLocation.url;
       if (!alreadyAtDestination) {
-        await page.goto(monitor.driveUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+        await page.goto(baseDriveUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
         await page.waitForLoadState('networkidle', { timeout: 15_000 }).catch(() => {});
       }
       if (isGoogleLogin(page.url())) {
@@ -938,13 +1099,15 @@ async function uploadPdfToDrive(monitor, filename, pdfPath, relativePath = '') {
 async function processQueuedFile(monitor, item) {
   let sourcePath;
   let converted;
+  let filename = item.uploadName || item.name;
   try {
-    logEvent('info', 'Datei wird aus SharePoint geladen: ' + safeFileName(item.name), { monitor: monitor.label });
+    logEvent('info', 'Datei wird aus SharePoint geladen: ' + safeFileName(filename), { monitor: monitor.label });
     sourcePath = await downloadSharePointFile(monitor, item);
-    logEvent('info', 'SharePoint-Download abgeschlossen: ' + safeFileName(item.name), { monitor: monitor.label });
-    converted = await convertToPdf(item.name, sourcePath);
-    logEvent('info', 'Google-Drive-Upload startet: ' + safeFileName(item.name), { monitor: monitor.label });
-    const result = await uploadPdfToDrive(monitor, item.name, converted.path, item.relativePath || '');
+    filename = item.uploadName || item.name;
+    logEvent('info', 'SharePoint-Download abgeschlossen: ' + safeFileName(filename), { monitor: monitor.label });
+    converted = await convertToPdf(filename, sourcePath);
+    logEvent('info', 'Google-Drive-Upload startet: ' + safeFileName(filename), { monitor: monitor.label });
+    const result = await uploadPdfToDrive(monitor, filename, converted.path, item.relativePath || '');
     item.status = result.duplicate ? 'already-present' : 'uploaded';
     item.completedAt = new Date().toISOString();
     logEvent('info', result.duplicate
@@ -1018,6 +1181,7 @@ async function syncMonitor(monitor) {
     monitor.lastSyncAt = new Date().toISOString();
     monitor.seen ||= {};
     monitor.pending ||= [];
+    reconcileLegacyFileKeys(monitor, files);
     if (monitor.existingFilesPolicyVersion !== 1) {
       const baselineCount = markExistingFilesAsBaseline(monitor, files);
       logEvent('info', 'Vorhandene Dateien werden übersprungen und können je Fach manuell importiert werden (' + baselineCount + ' neu erkannt).', { monitor: monitor.label });
@@ -1041,14 +1205,24 @@ async function syncMonitor(monitor) {
       }
       try {
         await processQueuedFile(monitor, item);
-        monitor.seen[item.key] = { name: item.name, status: item.status, completedAt: item.completedAt };
+        monitor.seen[item.key] = {
+          name: item.name,
+          relativePath: item.relativePath || '',
+          status: item.status,
+          completedAt: item.completedAt,
+        };
         monitor.pending.splice(index, 1);
         await saveState();
       } catch (error) {
         item.attempts = (item.attempts || 0) + 1;
         item.lastError = publicError(error);
         if (error.permanent) {
-          monitor.seen[item.key] = { name: item.name, status: 'unsupported', completedAt: new Date().toISOString() };
+          monitor.seen[item.key] = {
+            name: item.name,
+            relativePath: item.relativePath || '',
+            status: 'unsupported',
+            completedAt: new Date().toISOString(),
+          };
           monitor.pending.splice(index, 1);
           logEvent('warn', 'Dateityp übersprungen: ' + safeFileName(item.name) + ' — ' + item.lastError, { monitor: monitor.label });
           continue;
@@ -1104,6 +1278,8 @@ function publicMonitor(monitor) {
   return {
     id: monitor.id,
     label: monitor.label,
+    driveFolderUrl: monitor.driveFolderUrl || monitor.driveUrl || null,
+    driveFolderManaged: Boolean(monitor.driveRootManaged),
     startedAt: monitor.startedAt,
     lastSyncAt: monitor.lastSyncAt || null,
     pending: monitor.pending?.length || 0,
@@ -1159,22 +1335,36 @@ async function api(req, res, pathname) {
     await openBrowserPage(String(body.target || ''));
     return sendJson(res, 200, { ok: true });
   }
+  if (req.method === 'GET' && apiPath === '/settings') {
+    return sendJson(res, 200, { driveRootUrl: state.driveRootUrl || '' });
+  }
+  if (req.method === 'PUT' && apiPath === '/settings') {
+    const body = await readBody(req);
+    state.driveRootUrl = validateDriveUrl(body.driveRootUrl);
+    await saveState();
+    return sendJson(res, 200, { driveRootUrl: state.driveRootUrl });
+  }
   if (req.method === 'GET' && apiPath === '/monitors') {
     return sendJson(res, 200, { monitors: state.monitors.map(publicMonitor) });
   }
   if (req.method === 'POST' && apiPath === '/monitors') {
     const body = await readBody(req);
     const sourceUrl = validateSharePointUrl(body.sourceUrl);
-    const driveUrl = validateDriveUrl(body.driveUrl);
+    if (!state.driveRootUrl) {
+      return sendJson(res, 409, { error: 'Speichere zuerst einmalig den Google-Drive-Stammordner.' });
+    }
+    validateDriveUrl(state.driveRootUrl);
     const label = safeFileName(body.label || 'Schulordner');
-    if (state.monitors.some((item) => item.sourceUrl === sourceUrl && item.driveUrl === driveUrl)) {
+    if (state.monitors.some((item) => item.sourceUrl === sourceUrl)) {
       return sendJson(res, 409, { error: 'Diese Ordnerverbindung wird bereits überwacht.' });
     }
     const monitor = {
       id: crypto.randomUUID(),
       label,
       sourceUrl,
-      driveUrl,
+      driveRootManaged: true,
+      driveFolderName: label,
+      driveFolderUrl: null,
       startedAt: new Date().toISOString(),
       recursiveBaselineInitialized: true,
       existingFilesPolicyVersion: 1,

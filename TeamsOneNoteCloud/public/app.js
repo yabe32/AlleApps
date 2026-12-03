@@ -3,6 +3,7 @@ const $ = (id) => document.getElementById(id);
 const loginView = $('login-view');
 const appView = $('app-view');
 let browserConnected = false;
+let driveRootConfigured = false;
 
 async function request(path, options = {}) {
   const response = await fetch(BASE + '/api' + path, {
@@ -36,9 +37,10 @@ function setBrowserStatus(data) {
   status.classList.toggle('offline', !data.connected);
   if (data.error) status.title = data.error;
   else status.removeAttribute('title');
-  for (const button of [$('open-teams'), $('open-drive'), $('add-monitor'), $('sync-button')]) {
+  for (const button of [$('open-teams'), $('open-drive'), $('sync-button')]) {
     button.disabled = !data.connected;
   }
+  $('add-monitor').disabled = !browserConnected || !driveRootConfigured;
 }
 
 function renderMonitors(monitors) {
@@ -61,12 +63,23 @@ function renderMonitors(monitors) {
       status.textContent = monitor.pending + ' Datei(en) warten auf Übertragung';
     } else if (monitor.baselineCount) {
       status.textContent = monitor.baselineCount + ' vorhandene Datei(en) zum manuellen Import bereit';
+    } else if (monitor.driveFolderManaged && !monitor.driveFolderUrl) {
+      status.textContent = 'Drive-Fachordner wird beim ersten Upload erstellt';
     } else if (monitor.lastSyncAt) {
       status.textContent = 'Zuletzt geprüft: ' + new Date(monitor.lastSyncAt).toLocaleString('de-DE');
     } else {
       status.textContent = 'Wird überwacht';
     }
     copy.append(title, status);
+    if (monitor.driveFolderUrl) {
+      const driveLink = document.createElement('a');
+      driveLink.className = 'drive-folder-link';
+      driveLink.href = monitor.driveFolderUrl;
+      driveLink.target = '_blank';
+      driveLink.rel = 'noopener noreferrer';
+      driveLink.textContent = 'Google-Drive-Fachordner öffnen';
+      copy.append(driveLink);
+    }
     const actions = document.createElement('div');
     actions.className = 'monitor-actions';
     const importButton = document.createElement('button');
@@ -144,11 +157,14 @@ function renderLogs(logs) {
 
 async function refreshData() {
   try {
-    const [monitorResult, logResult, browserResult] = await Promise.all([
+    const [monitorResult, logResult, browserResult, settings] = await Promise.all([
       request('/monitors'),
       request('/logs'),
       request('/browser/status'),
+      request('/settings'),
     ]);
+    driveRootConfigured = Boolean(settings.driveRootUrl);
+    if (document.activeElement !== $('drive-root-url')) $('drive-root-url').value = settings.driveRootUrl || '';
     setBrowserStatus(browserResult);
     renderMonitors(monitorResult.monitors || []);
     renderLogs(logResult.logs || []);
@@ -224,7 +240,6 @@ $('monitor-form').addEventListener('submit', async (event) => {
       body: JSON.stringify({
         label: $('monitor-label').value,
         sourceUrl: $('source-url').value,
-        driveUrl: $('drive-url').value,
       }),
     });
     $('monitor-form').reset();
@@ -235,7 +250,30 @@ $('monitor-form').addEventListener('submit', async (event) => {
     errorBox.classList.remove('hidden');
   } finally {
     button.textContent = 'Ordner hinzufügen';
+    button.disabled = !browserConnected || !driveRootConfigured;
+  }
+});
+
+$('drive-root-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const errorBox = $('drive-root-error');
+  const button = $('save-drive-root');
+  errorBox.classList.add('hidden');
+  button.disabled = true;
+  button.textContent = 'Stammordner wird gespeichert ...';
+  try {
+    await request('/settings', {
+      method: 'PUT',
+      body: JSON.stringify({ driveRootUrl: $('drive-root-url').value.trim() }),
+    });
+    await refreshData();
+    showNotice('Google-Drive-Stammordner gespeichert. Fachordner werden automatisch angelegt.', 'success');
+  } catch (error) {
+    errorBox.textContent = error.message;
+    errorBox.classList.remove('hidden');
+  } finally {
     button.disabled = false;
+    button.textContent = 'Stammordner speichern';
   }
 });
 
