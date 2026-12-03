@@ -19,6 +19,7 @@ const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || 'https://webgbt.duckdns.
 const BROWSER_REMOTE_URL = (process.env.BROWSER_REMOTE_URL || 'https://browseer.duckdns.org').replace(/\/$/, '');
 const BROWSER_CDP_ENDPOINT = process.env.BROWSER_CDP_ENDPOINT || 'http://browser:9223';
 const MAX_FILE_BYTES = Number(process.env.MAX_FILE_MB || 40) * 1024 * 1024;
+const AUTO_SYNC_INTERVAL_MS = 5 * 60 * 60 * 1000;
 const COOKIE_NAME = 'schulsync_session';
 const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60;
 const CDP_CONNECT_TIMEOUT_MS = 20_000;
@@ -579,15 +580,16 @@ function sharePointFolderIdentity(value) {
   return url.origin.toLowerCase() + '|' + sharePointFolderPath(value).toLowerCase();
 }
 
-function isSharePointFolderInside(candidate, root) {
-  const candidateUrl = new URL(candidate);
-  const rootUrl = new URL(root);
-  if (candidateUrl.hostname.toLowerCase() !== rootUrl.hostname.toLowerCase()) return false;
-  const candidatePath = sharePointFolderPath(candidate).toLowerCase();
-  const rootPath = sharePointFolderPath(root).toLowerCase();
-  return Boolean(rootPath && candidatePath && (
-    candidatePath === rootPath || candidatePath.startsWith(rootPath + '/')
-  ));
+function isSharePointFolderLink(candidate, reference) {
+  try {
+    const candidateUrl = new URL(candidate);
+    const referenceUrl = new URL(reference);
+    return candidateUrl.protocol === 'https:' && referenceUrl.protocol === 'https:' &&
+      candidateUrl.hostname.toLowerCase() === referenceUrl.hostname.toLowerCase() &&
+      candidateUrl.hostname.toLowerCase().endsWith('.sharepoint.com');
+  } catch {
+    return false;
+  }
 }
 
 function relativeSharePointFolderPath(root, folder) {
@@ -636,9 +638,12 @@ async function scanSharePointFolder(monitor) {
           const iconMarkers = Array.from(row.querySelectorAll('[data-icon-name], [data-automationid], [alt]'))
             .flatMap((element) => ['data-icon-name', 'data-automationid', 'alt']
               .map((attribute) => element.getAttribute(attribute) || ''));
+          const rowMarkers = Array.from(row.attributes).map((attribute) => attribute.value || '');
           const accessibleLabels = Array.from(row.querySelectorAll('[aria-label], [title]'))
-            .flatMap((element) => ['aria-label', 'title'].map((attribute) => element.getAttribute(attribute) || ''));
-          const folderMarker = iconMarkers.some((value) => /folder|ordner/i.test(value)) ||
+            .flatMap((element) => ['aria-label', 'title'].map((attribute) => element.getAttribute(attribute) || ''))
+            .concat([row.getAttribute('aria-label') || '', row.getAttribute('title') || '']);
+          const folderMarker = row.getAttribute('data-is-folder') === 'true' ||
+            [...iconMarkers, ...rowMarkers].some((value) => /folder|ordner/i.test(value)) ||
             accessibleLabels.some((value) => /^(?:open\s+)?(?:folder|ordner)(?:\s+icon)?$/i.test(value.trim()));
           const links = Array.from(row.querySelectorAll('a[href]'));
           const fileNameCandidates = [
@@ -658,21 +663,22 @@ async function scanSharePointFolder(monitor) {
           }
 
           const isFolderHref = (item) => /(?:\/:f:\/r\/|[?&](?:id|RootFolder)=)/i.test(item.getAttribute('href') || '');
-          const folderLink = links.find((item) => isFolderHref(item)) || null;
-          const labelLink = folderLink || links.find((item) => {
+          const explicitFolderLink = links.find((item) => isFolderHref(item)) || null;
+          const labelLink = explicitFolderLink || links.find((item) => {
             const label = String(item.innerText || item.getAttribute('aria-label') || '').trim();
             return label && !filePattern.test(label);
           });
+          const folderLink = explicitFolderLink || (folderMarker ? labelLink : null);
           if (!folderMarker && !folderLink) continue;
 
-          const plainFolderName = lines.find((value) => !filePattern.test(value) && !sizePattern.test(value) &&
+          const plainFolderName = lines.find((value) => (folderMarker || !filePattern.test(value)) && !sizePattern.test(value) &&
             !/\b\d{1,2}[:.]\d{2}\b/.test(value) && !/^(?:name|modified|modified by|geändert|geändert von)$/i.test(value));
-          const folderName = String(folderLink?.innerText || folderLink?.getAttribute('aria-label') || '').trim() ||
-            plainFolderName || String(labelLink?.innerText || labelLink?.getAttribute('aria-label') || '').trim() || '';
+          const folderLinkName = String(folderLink?.innerText || folderLink?.getAttribute('aria-label') || '').trim();
+          const folderName = (explicitFolderLink && folderLinkName) || plainFolderName || folderLinkName || '';
           if (folderName) folders.push({ name: folderName, href: folderLink?.href || '', rowIndex });
         }
 
-        if (!files.length) {
+        if (!files.length && !folders.length) {
           for (const anchor of Array.from(document.querySelectorAll('a[href]'))) {
             const candidates = [anchor.innerText, anchor.getAttribute('aria-label'), anchor.getAttribute('title'), anchor.getAttribute('download')]
               .map((value) => String(value || '').trim()).filter((value) => filePattern.test(value));
@@ -721,18 +727,19 @@ async function scanSharePointFolder(monitor) {
         if (child.href) {
           try {
             const candidate = new URL(child.href, actualFolderUrl);
-            if (candidate.protocol === 'https:' && isSharePointFolderInside(candidate.toString(), monitor.sourceUrl) &&
+            if (isSharePointFolderLink(candidate.toString(), currentFolder.url) &&
                 sharePointFolderIdentity(candidate.toString()) !== folderKey) {
               childUrl = candidate.toString();
             }
           } catch {}
-        } else {
+        }
+        if (!childUrl) {
           const parentUrl = page.url();
           const row = page.locator('[data-automationid*="DetailsRow"], [role="row"]').nth(child.rowIndex);
           await row.dblclick({ timeout: 5_000 }).catch(() => {});
           await page.waitForURL((url) => url.toString() !== parentUrl, { timeout: 6_000 }).catch(() => {});
           const candidate = page.url();
-          if (candidate !== parentUrl && isSharePointFolderInside(candidate, monitor.sourceUrl) &&
+          if (candidate !== parentUrl && isSharePointFolderLink(candidate, parentUrl) &&
               sharePointFolderIdentity(candidate) !== folderKey) {
             childUrl = candidate;
           }
@@ -742,12 +749,19 @@ async function scanSharePointFolder(monitor) {
           }
         }
 
-        if (!childUrl || visitedFolders.has(sharePointFolderIdentity(childUrl))) continue;
+        if (!childUrl) {
+          logEvent('warn', 'SharePoint-Unterordner konnte nicht geöffnet werden: ' + safeFileName(child.name), { monitor: monitor.label });
+          continue;
+        }
+        if (visitedFolders.has(sharePointFolderIdentity(childUrl))) continue;
         const childRelativePath = [relativePath, child.name].filter(Boolean).join('/');
         folders.push({ url: childUrl, relativePath: childRelativePath });
       }
     }
 
+      monitor.foldersScanned = visitedFolders.size;
+      monitor.filesScanned = foundFiles.size;
+      logEvent('info', 'SharePoint-Prüfung: ' + visitedFolders.size + ' Ordner, ' + foundFiles.size + ' Datei(en) einschließlich Unterordner gefunden.', { monitor: monitor.label });
       return Array.from(foundFiles.values());
     } catch (error) {
       throw error;
@@ -1280,6 +1294,7 @@ function publicMonitor(monitor) {
     label: monitor.label,
     driveFolderUrl: monitor.driveFolderUrl || monitor.driveUrl || null,
     driveFolderManaged: Boolean(monitor.driveRootManaged),
+    foldersScanned: monitor.foldersScanned || 0,
     startedAt: monitor.startedAt,
     lastSyncAt: monitor.lastSyncAt || null,
     pending: monitor.pending?.length || 0,
@@ -1518,9 +1533,8 @@ server.requestTimeout = 120_000;
 server.keepAliveTimeout = 5_000;
 server.listen(PORT, HOST, () => console.log('SchulSync und TaskCard listening on ' + HOST + ':' + PORT + BASE_PATH + ' und ' + TASKCARD_BASE_PATH));
 
-const syncTimer = setInterval(() => { void syncAll(); }, 60_000);
+const syncTimer = setInterval(() => { void syncAll(); }, AUTO_SYNC_INTERVAL_MS);
 syncTimer.unref();
-setTimeout(() => { void syncAll(); }, 10_000).unref();
 setInterval(() => {
   const now = Date.now();
   for (const [key, attempts] of loginAttempts) if (attempts.resetAt < now) loginAttempts.delete(key);

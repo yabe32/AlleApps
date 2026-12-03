@@ -70,6 +70,7 @@ function renderMonitors(monitors) {
     } else {
       status.textContent = 'Wird überwacht';
     }
+    if (monitor.foldersScanned) status.textContent += ' · ' + monitor.foldersScanned + ' SharePoint-Ordner';
     copy.append(title, status);
     if (monitor.driveFolderUrl) {
       const driveLink = document.createElement('a');
