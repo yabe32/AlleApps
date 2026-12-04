@@ -529,6 +529,36 @@ function isMicrosoftLogin(pageUrl) {
   return url.hostname === 'login.microsoftonline.com' || /\/_layouts\/15\/authenticate\.aspx/i.test(url.pathname);
 }
 
+async function resumeSharePointMicrosoftSession(page, monitor) {
+  const promptPattern = /melden sie sich bei ihrem microsoft[- ]konto an, um fortzufahren|sign in to your microsoft account to continue/i;
+  const prompt = page.getByText(promptPattern).first();
+  if (!await prompt.isVisible().catch(() => false)) return false;
+
+  let container = page;
+  const dialog = page.getByRole('dialog').filter({ hasText: promptPattern }).first();
+  if (await dialog.isVisible().catch(() => false)) container = dialog;
+
+  let signInButton = container.getByRole('button', { name: /^(?:anmelden|sign in)$/i }).first();
+  if (!await signInButton.isVisible().catch(() => false)) {
+    signInButton = container.getByRole('link', { name: /^(?:anmelden|sign in)$/i }).first();
+  }
+  if (!await signInButton.isVisible().catch(() => false)) {
+    throw new Error('SharePoint fordert eine Microsoft-Anmeldung an, aber die Schaltfläche „Anmelden“ wurde nicht gefunden.');
+  }
+
+  await signInButton.click({ timeout: 10_000 });
+  await prompt.waitFor({ state: 'hidden', timeout: 20_000 }).catch(() => {});
+  await page.waitForLoadState('domcontentloaded', { timeout: 8_000 }).catch(() => {});
+  await page.locator('[role="row"], [data-automationid*="DetailsRow"], [role="grid"], [role="treegrid"]').first()
+    .waitFor({ state: 'visible', timeout: 12_000 }).catch(() => {});
+  if (await prompt.isVisible().catch(() => false)) {
+    throw new Error('SharePoint zeigt nach „Anmelden“ weiterhin die Microsoft-Anmeldung an.');
+  }
+
+  logEvent('info', 'Microsoft-Anmeldehinweis erkannt; „Anmelden“ wurde im gespeicherten Chromium-Profil gedrückt.', { monitor: monitor?.label || 'SharePoint' });
+  return true;
+}
+
 function isGoogleLogin(pageUrl) {
   return new URL(pageUrl).hostname === 'accounts.google.com';
 }
@@ -623,9 +653,11 @@ async function scanSharePointFolder(monitor) {
 
       await page.goto(currentFolder.url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
       await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {});
+      await resumeSharePointMicrosoftSession(page, monitor);
       await page.locator('[role="row"], [data-automationid*="DetailsRow"]').first().waitFor({ timeout: 12_000 }).catch(() => {});
       await page.waitForTimeout(700);
 
+      await resumeSharePointMicrosoftSession(page, monitor);
       if (isMicrosoftLogin(page.url())) {
         throw new Error('Die Microsoft-Anmeldung ist abgelaufen oder noch nicht erfolgt. Melde dich im Chromium-Browser an und starte die Pruefung erneut.');
       }
@@ -858,6 +890,7 @@ async function downloadSharePointFile(monitor, item) {
         await page.goto(sourceFolderUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
       }
       await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
+      await resumeSharePointMicrosoftSession(page, monitor);
       if (isMicrosoftLogin(page.url())) {
         throw new Error('Die Microsoft-Anmeldung ist abgelaufen. Melde dich im Chromium-Browser erneut an.');
       }
